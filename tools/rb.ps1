@@ -1,0 +1,1 @@
+& "$PSScriptRoot\run_bot_brave.ps1"

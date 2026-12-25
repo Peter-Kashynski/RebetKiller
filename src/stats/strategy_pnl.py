@@ -1,0 +1,423 @@
+"""Aggregate per-strategy profit from RebetKiller JSONL logs (BB)."""
+
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from src.config import ROOT
+
+UNDATED_DAY_KEY = "__undated__"
+# hand_pnl rows without ts (UTC calendar day for this project session).
+LEGACY_HAND_PNL_DAY = "2026-12-25"
+# Profitability canvas: every winning hand above this (bb) gets a screenshot slot.
+DAILY_BIG_HAND_MIN_BB = 50.0
+
+from src.strategy.strategy_names import normalize_strategy_for_stats
+
+
+@dataclass
+class StrategyPnlSummary:
+    strategy: str
+    hands: int = 0
+    profit_chips: float = 0.0
+    profit_bb: float = 0.0
+    cumulative_bb: list[float] = field(default_factory=list)
+    hand_numbers: list[int | None] = field(default_factory=list)
+
+    @property
+    def bb_per_100(self) -> float | None:
+        if self.hands <= 0:
+            return None
+        return (self.profit_bb / self.hands) * 100.0
+
+
+@dataclass
+class DayPnlSummary:
+    date: str
+    hands: int = 0
+    flop_hands: int = 0
+    profit_chips: float = 0.0
+    profit_bb: float = 0.0
+    wins: int = 0
+    losses: int = 0
+    breakeven: int = 0
+
+    @property
+    def bb_per_100(self) -> float | None:
+        if self.hands <= 0:
+            return None
+        return (self.profit_bb / self.hands) * 100.0
+
+
+@dataclass
+class BigWinHand:
+    day: str
+    profit_bb: float
+    profit_chips: float
+    hand_max_pot: float
+    hand_number: int | None
+    hand_history: str | None
+    win_screenshot: str | None
+    log_seq: int
+    dashboard_test_capture: bool = False
+
+
+@dataclass
+class PnlReport:
+    strategies: dict[str, StrategyPnlSummary] = field(default_factory=dict)
+    daily: dict[str, DayPnlSummary] = field(default_factory=dict)
+    big_wins: list[BigWinHand] = field(default_factory=list)
+    default_strategy: str | None = None
+    source_path: str | None = None
+    source_paths: list[str] = field(default_factory=list)
+    hand_pnl_rows: int = 0
+    chip_usd_per_chip: float = 1.0
+    _hand_pnl_seq: int = 0
+
+    def sorted_daily(self) -> list[DayPnlSummary]:
+        """One row per UTC month-day so clock-skew years do not duplicate chart columns."""
+        merged: dict[str, DayPnlSummary] = {}
+        for row in self.daily.values():
+            iso = LEGACY_HAND_PNL_DAY if row.date == UNDATED_DAY_KEY else row.date
+            bucket = iso[5:] if len(iso) >= 10 else iso
+            if bucket not in merged:
+                merged[bucket] = DayPnlSummary(
+                    date=iso,
+                    hands=row.hands,
+                    flop_hands=row.flop_hands,
+                    profit_chips=row.profit_chips,
+                    profit_bb=row.profit_bb,
+                    wins=row.wins,
+                    losses=row.losses,
+                    breakeven=row.breakeven,
+                )
+                continue
+            cur = merged[bucket]
+            if iso > cur.date:
+                cur.date = iso
+            cur.hands += row.hands
+            cur.flop_hands += row.flop_hands
+            cur.profit_chips += row.profit_chips
+            cur.profit_bb += row.profit_bb
+            cur.wins += row.wins
+            cur.losses += row.losses
+            cur.breakeven += row.breakeven
+        return sorted(merged.values(), key=lambda r: r.date)
+
+    def daily_top_wins(self) -> dict[str, list[dict[str, Any]]]:
+        """All winning hands over DAILY_BIG_HAND_MIN_BB per UTC day (merged month-day buckets)."""
+        groups: dict[str, list[BigWinHand]] = {}
+        for win in self.big_wins:
+            bucket = _day_bucket(win.day)
+            groups.setdefault(bucket, []).append(win)
+        out: dict[str, list[dict[str, Any]]] = {}
+        for wins in groups.values():
+            display_date = max(w.day for w in wins)
+            ranked = sorted(wins, key=lambda w: w.profit_bb, reverse=True)
+            out[display_date] = [
+                {
+                    "id": str(w.log_seq),
+                    "hand_number": w.hand_number,
+                    "profit_bb": round(w.profit_bb, 2),
+                    "profit_chips": round(w.profit_chips, 2),
+                    "hand_max_pot": round(w.hand_max_pot, 2),
+                    "hand_history": w.hand_history,
+                    "screenshot_data_url": _screenshot_data_url(w.win_screenshot),
+                    "is_test_capture": w.dashboard_test_capture,
+                }
+                for w in ranked
+            ]
+        return dict(sorted(out.items(), key=lambda kv: kv[0]))
+
+    def to_dict(self) -> dict[str, Any]:
+        paths = self.source_paths or (
+            [self.source_path] if self.source_path else []
+        )
+        return {
+            "source_path": self.source_path or (" + ".join(paths) if paths else None),
+            "source_paths": paths,
+            "default_strategy": self.default_strategy,
+            "hand_pnl_rows": self.hand_pnl_rows,
+            "chip_usd_per_chip": self.chip_usd_per_chip,
+            "daily": [
+                {
+                    "date": d.date,
+                    "hands": d.hands,
+                    "flop_hands": d.flop_hands,
+                    "profit_chips": round(d.profit_chips, 2),
+                    "profit_bb": round(d.profit_bb, 2),
+                    "profit_usd": round(d.profit_chips * self.chip_usd_per_chip, 2),
+                    "bb_per_100": (
+                        round(d.bb_per_100, 1) if d.bb_per_100 is not None else None
+                    ),
+                    "wins": d.wins,
+                    "losses": d.losses,
+                    "breakeven": d.breakeven,
+                }
+                for d in self.sorted_daily()
+            ],
+            "daily_top_wins": self.daily_top_wins(),
+            "strategies": {
+                k: {
+                    "hands": v.hands,
+                    "profit_chips": round(v.profit_chips, 2),
+                    "profit_bb": round(v.profit_bb, 4),
+                    "bb_per_100": (
+                        round(v.bb_per_100, 2) if v.bb_per_100 is not None else None
+                    ),
+                    "cumulative_bb": [round(x, 4) for x in v.cumulative_bb],
+                    "hand_numbers": v.hand_numbers,
+                }
+                for k, v in sorted(self.strategies.items())
+            },
+        }
+
+
+def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+
+def _day_key_from_record(rec: dict[str, Any]) -> str:
+    ts = rec.get("ts")
+    if not ts or not isinstance(ts, str):
+        return LEGACY_HAND_PNL_DAY
+    today = datetime.now(timezone.utc).date()
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        day = dt.astimezone(timezone.utc).date()
+    except ValueError:
+        if len(ts) >= 10 and ts[4] == "-" and ts[7] == "-":
+            day = datetime.fromisoformat(ts[:10]).date()
+        else:
+            return LEGACY_HAND_PNL_DAY
+    # Mis-set system clocks can log hand_pnl in the future; bucket with today (UTC).
+    if day > today:
+        return today.isoformat()
+    return day.isoformat()
+
+
+def _day_bucket(iso: str) -> str:
+    day = LEGACY_HAND_PNL_DAY if iso == UNDATED_DAY_KEY else iso
+    return day[5:] if len(day) >= 10 else day
+
+
+_SCREENSHOT_EMBED_MAX_BYTES = 1_500_000
+
+
+def _screenshot_data_url(relative_path: str | None) -> str | None:
+    if not relative_path:
+        return None
+    path = ROOT.joinpath(*relative_path.replace("\\", "/").split("/"))
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    if len(data) > _SCREENSHOT_EMBED_MAX_BYTES:
+        return None
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _attach_hand_history_from_hand_end(records: list[dict[str, Any]]) -> None:
+    """Older logs wrote hand_pnl before hand_end; copy action_line onto wins."""
+    ends: dict[Any, str] = {}
+    for rec in records:
+        if rec.get("event") == "hand_end":
+            line = rec.get("action_line")
+            if line:
+                ends[rec.get("hand_number")] = str(line)
+    for rec in records:
+        if rec.get("event") != "hand_pnl" or rec.get("hand_history"):
+            continue
+        hist = ends.get(rec.get("hand_number"))
+        if hist:
+            rec["hand_history"] = hist
+
+
+def _touch_day(report: PnlReport, day: str) -> DayPnlSummary:
+    if day not in report.daily:
+        report.daily[day] = DayPnlSummary(date=day)
+    return report.daily[day]
+
+
+def _touch(report: PnlReport, strategy: str) -> StrategyPnlSummary:
+    if strategy not in report.strategies:
+        report.strategies[strategy] = StrategyPnlSummary(strategy=strategy)
+    return report.strategies[strategy]
+
+
+def discover_watch_logs(runs_dir: Path) -> list[Path]:
+    """All account watch logs (e.g. Brave + Chrome) under runs/."""
+    if not runs_dir.is_dir():
+        return []
+    return sorted(runs_dir.glob("dom_watch*.jsonl"))
+
+
+def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
+    """Drop obvious table buy-ins from older logs that lack pot/invest metadata."""
+    profit_chips = float(rec.get("profit_chips") or 0.0)
+    bb = float(rec.get("bb_size") or 0.0)
+    if bb <= 0.01:
+        bb = 0.5
+    profit_bb = float(rec.get("profit_bb") or (profit_chips / bb))
+
+    max_pot = rec.get("hand_max_pot")
+    invested = float(rec.get("hero_invested_chips") or 0.0)
+    buy_ex = float(rec.get("buy_in_excluded_chips") or 0.0)
+    start = rec.get("hero_stack_start")
+    end = rec.get("hero_stack_end")
+    stack_delta = (
+        float(end) - float(start)
+        if start is not None and end is not None
+        else profit_chips
+    )
+
+    if profit_chips > 0 and max_pot is not None:
+        pot = float(max_pot)
+        # Pot 0 means DOM did not report a hand pot — do not cap real stack wins to zero.
+        # Tiny pot vs large stack win = end-of-hand DOM flicker; trust stack delta.
+        pot_plausible = pot >= max(stack_delta * 0.5, bb * 3)
+        if (
+            pot > 0.01
+            and pot_plausible
+            and buy_ex < 0.01
+            and stack_delta > pot + bb * 0.05
+        ):
+            profit_chips = max(-stack_delta, pot - invested)
+            profit_chips = min(profit_chips, stack_delta)
+            profit_bb = profit_chips / bb
+    elif profit_chips > 0 and max_pot is None and buy_ex < 0.01:
+        # Legacy rows before hand_max_pot — only remove huge single-hand spikes (rebuys).
+        if profit_bb > 80.0:
+            profit_chips = 0.0
+            profit_bb = 0.0
+
+    return profit_chips, profit_bb
+
+
+def _apply_hand_pnl_record(
+    report: PnlReport,
+    rec: dict[str, Any],
+    *,
+    found_default: str | None,
+    default_strategy: str | None,
+) -> str | None:
+    if rec.get("event") == "session_start" and rec.get("strategy"):
+        found_default = normalize_strategy_for_stats(str(rec["strategy"]))
+        report.default_strategy = found_default
+        return found_default
+    if rec.get("event") != "hand_pnl":
+        return found_default
+
+    report.hand_pnl_rows += 1
+    report._hand_pnl_seq += 1
+    log_seq = report._hand_pnl_seq
+    raw = rec.get("strategy") or found_default or default_strategy or "unknown"
+    strat = normalize_strategy_for_stats(str(raw))
+    profit_chips, profit_bb = _sanitize_logged_hand_pnl(rec)
+
+    row = _touch(report, strat)
+    row.hands += 1
+    row.profit_chips += profit_chips
+    row.profit_bb += profit_bb
+    prev = row.cumulative_bb[-1] if row.cumulative_bb else 0.0
+    row.cumulative_bb.append(prev + profit_bb)
+    # Sequential across merged account logs (table hand_number repeats per session).
+    row.hand_numbers.append(row.hands)
+
+    canon = report.default_strategy or default_strategy
+    if canon is None or strat == normalize_strategy_for_stats(str(canon)):
+        day = _touch_day(report, _day_key_from_record(rec))
+        day.hands += 1
+        day.profit_chips += profit_chips
+        day.profit_bb += profit_bb
+        if rec.get("hero_saw_flop"):
+            day.flop_hands += 1
+        if abs(profit_bb) < 0.05:
+            day.breakeven += 1
+        elif profit_bb > 0:
+            day.wins += 1
+        else:
+            day.losses += 1
+        day_key = _day_key_from_record(rec)
+        test_capture = bool(rec.get("dashboard_screenshot"))
+        if profit_bb > DAILY_BIG_HAND_MIN_BB or test_capture:
+            hist = rec.get("hand_history")
+            shot = rec.get("win_screenshot")
+            report.big_wins.append(
+                BigWinHand(
+                    day=day_key,
+                    profit_bb=profit_bb,
+                    profit_chips=profit_chips,
+                    hand_max_pot=float(rec.get("hand_max_pot") or 0.0),
+                    hand_number=rec.get("hand_number"),
+                    hand_history=str(hist) if hist else None,
+                    win_screenshot=str(shot) if shot else None,
+                    log_seq=log_seq,
+                    dashboard_test_capture=test_capture,
+                )
+            )
+
+    return found_default
+
+
+def aggregate_strategy_pnl_paths(
+    paths: list[Path],
+    *,
+    default_strategy: str | None = None,
+    chip_usd_per_chip: float = 1.0,
+) -> PnlReport:
+    """Merge hand_pnl from every watch log (all tables / browsers)."""
+    report = PnlReport(
+        default_strategy=default_strategy,
+        chip_usd_per_chip=chip_usd_per_chip,
+    )
+    resolved: list[str] = []
+
+    for path in paths:
+        if not path.is_file():
+            continue
+        resolved.append(str(path.resolve()).replace("\\", "/"))
+        found_default: str | None = None
+        file_records = list(iter_jsonl(path))
+        _attach_hand_history_from_hand_end(file_records)
+        for rec in file_records:
+            found_default = _apply_hand_pnl_record(
+                report,
+                rec,
+                found_default=found_default,
+                default_strategy=default_strategy,
+            )
+
+    report.source_paths = resolved
+    report.source_path = " + ".join(resolved) if resolved else None
+    if report.default_strategy is None and default_strategy:
+        report.default_strategy = default_strategy
+    return report
+
+
+def aggregate_strategy_pnl(
+    path: Path,
+    *,
+    default_strategy: str | None = None,
+    chip_usd_per_chip: float = 1.0,
+) -> PnlReport:
+    return aggregate_strategy_pnl_paths(
+        [path],
+        default_strategy=default_strategy,
+        chip_usd_per_chip=chip_usd_per_chip,
+    )

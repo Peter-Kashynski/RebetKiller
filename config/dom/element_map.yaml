@@ -1,0 +1,317 @@
+# DOM field map for ReBet (Chrome). Fill in selectors from DevTools.
+# Use data-testid / data-*-target / data-tcm-color — not css-xxxxx classes.
+#
+# situation_* blocks: paste notes or outer HTML when the row is ambiguous.
+
+meta:
+  site: rebet
+  hero_seat_anchor: dynamic # seat whose name/title contains "(You)"; not first user-avatar (all seats have it)
+  hero_display_name: cornwall # optional sanity check — not used for seat discovery (hero = "(You)" in DOM)
+  table:
+    scope: main
+    seats_container: "8 seat divs under table layout (MuiBox-root)"
+    seat_root_template: '[data-request-seat-anchor="{n}"]'
+    seat_chip_template: '[data-seat-chip-target="{n}"]'
+    seat_anchors: [1, 2, 3, 4, 5, 6, 7, 8]
+    notes: data-seat-chip-target and data-request-seat-anchor match per seat (1-8)
+
+fields:
+  # --- Seat 1 — villain's turn, $60 stack (your screenshot) ---
+  - field: seat_roster
+    seat: table
+    description: All eight seats; occupied iff stack label present and not Away
+    seat_root: '[data-request-seat-anchor="{1..8}"]'
+    value:
+      selector: 'p[data-tcm-color*="global.text.light"]'
+      scope: per seat_root
+      parse: float
+      rule: occupied when stack parses; vacant seat has no stack p; Away badge/text → away true, occupied false
+    example_text: "anchors 1-8, 3 players with stacks"
+    notes: >
+      rebet_snapshot.js builds seats{} for anchors 1-8. SeatRosterTracker emits
+      seat_occupied, seat_vacant, seat_street_bet_changed, seat_folded,
+      seat_checked, acting_seat_changed, seat_action (action_kind check/fold/bet/call/raise)
+      per occupied seat. Multiway (3+ seated): use seat_action, not opponent_* events.
+      StreetActionLog turns seat_action into action_log_line, closes street with
+      street_action_complete + street_pot (→ pot N) on board advance or quiet round.
+      On each new hand (reset_hand), first preflop snapshot with dark street bets
+      emits post_sb / post_bb seat_action from chips in front (not "call to 1").
+      When seat.folded is true, ignore street_bet chip changes (stale carryover) and checks.
+      Vacant =
+      p[data-tcm-color*="global.light"] text "Invite" (fill.overlay chip). Occupied
+      stack = separate p global.text.light with cents e.g. 98.00 (not name title
+      line, not desktop-hand-status-badge "High Card", not span "0" disconnect).
+
+  - field: seat_stack
+    seat: "1"
+    description: Player chip stack behind
+    seat_root: '[data-request-seat-anchor="1"]'
+    value:
+      selector: 'p[data-tcm-color*="global.text.light"]'
+      scope: inside seat_root
+      parse: float
+    example_text: "60.00"
+    example_situation: seat 1's turn to act
+    notes: >
+      Hole cards [data-hole-card="true"][data-seat-number="1"]. Acting vs waiting:
+      player.in.container vs player.out.container (hero seat 2 paste: out + High Card badge).
+
+  - field: hero_hole_cards
+    seat: hero
+    description: Hero hole cards (face-up when dealt to us)
+    seat_root: hero_seat_root
+    value:
+      selector: '[data-hole-card="true"][data-seat-number="{hero_seat}"]'
+      scope: inside seat_root
+      parse: community_card_slot
+      inner: img alt / frontFace (data-card-index 0,1)
+    example_text: "7d, 9c"
+    example_situation: seat 2 showdown — alt 7D and 9C
+    notes: >
+      Showdown may keep data-tcm-string FACE_DOWN_HOLE_CARD_ALT while alt and
+      frontFace/5C.png are visible — parser prefers alt/src over tcm-string.
+
+  - field: opponent_hole_cards
+    seat: table
+    description: Villain hole cards when tabled at showdown
+    seat_root: '[data-request-seat-anchor] not hero'
+    value:
+      selector: '[data-hole-card="true"] img[src*="frontFace"]'
+      scope: opponent seat, data-seat-number = anchor
+      parse: card_from_img
+    example_text: 5C, 8S (One Pair on desktop-hand-status-badge)
+    example_situation: heads-up showdown seat 1
+    notes: Same frontFace pattern as board; face-down uses FACE_DOWN_HOLE_CARD_ALT.
+
+  - field: seat_bet
+    seat: "1"
+    description: Chips put in this betting round (not stack behind)
+    seat_root: '[data-request-seat-anchor="1"]'
+    value:
+      selector: 'p[data-tcm-color*="global.dark"]'
+      scope: inside seat_root
+      parse: float
+    example_text: "2"
+    example_situation: seat 1 bet 2
+    notes: >
+      Stack = global.text.light (60.00). Street bet row: img PLAYER_BET_CHIP_ALT
+      (chipFive.png) + sibling p global.dark — rebet_snapshot reads that p first.
+      Site rounds custom sizes on this label (4.69 displays as 5; 12.69 as 13);
+      no exact cents in that p unless UI shows decimals. Hole cards also use
+      global.shadow — do not use them for bet.
+
+  - field: seat_to_act
+    seat: table
+    description: Which seat is acting (1-8)
+    seat_root: null
+    value:
+      selector: '[data-request-seat-anchor]'
+      scope: "main; each seat root"
+      parse: seat_anchor_if
+      rule: inside seat, [data-tcm-color*="global.player.in.container"] with primary
+    example_text: "1"
+    example_situation: seat 1's turn to act
+    notes: Poll all anchors 1-8; first match wins (verify vs hero seat).
+
+  - field: seat_vacant
+    seat: "4"
+    description: Empty seat invite chip (no player)
+    seat_root: '[data-request-seat-anchor="4"]'
+    value:
+      selector: 'p[data-tcm-color*="global.light"]'
+      scope: inside seat_root
+      parse: presence
+      rule: text equals Invite (case insensitive)
+    example_text: Invite
+    example_situation: open seat — overlay fill.overlay.medium, no avatar/stack row
+    notes: No user-avatar, no hole cards, no 98.00 stack row.
+
+  # --- EXAMPLE — seat stack seat 2 (hero) ---
+  - field: seat_stack
+    seat: "2"
+    description: Player chip stack (not pot, not street bet)
+    seat_root: '[data-request-seat-anchor="2"]'
+    value:
+      selector: 'p[data-tcm-color*="global.text.light"]'
+      scope: inside seat_root below name row
+      parse: float
+    example_text: "98.00"
+    example_situation: hero cornwall (You) — name in p title, stack in sibling p
+    notes: >
+      Ignore p title="cornwall (You)" (name), desktop-hand-status-badge (High Card),
+      and span global.text.light "0" (disconnect/ping — not stack). Prefer xx.00.
+
+  # --- TEMPLATE — copy block below for each new field ---
+  - field: pot
+    seat: global
+    description: Center pot amount
+    seat_root: '[data-pot-target="true"]'
+    value:
+      selector: 'p[data-tcm-color*="global.light"]'
+      scope: inside seat_root
+      parse: float
+    example_text: "4"
+    example_situation: any street
+    notes: >
+      Root data-pot-target="true"; chip div data-pot-chip-target (svg); amount in
+      sibling p data-tcm-color*="global.light" (e.g. 3 preflop). Not inside chip div.
+      ReBet often lags center pot on the acting street. Preflop: pot_effective =
+      max(center, sum seat dark bets) — blinds overlap (center 3, seats 2+6 → 8).
+      Postflop: center holds prior streets, seats are this street only →
+      pot_effective = center + sum seats when center < sum (4 + 8 + 18 → 30).
+
+  - field: hero_seat_root
+    seat: hero
+    description: Root node for hero seat
+    seat_root: null
+    value:
+      selector: '[data-request-seat-anchor]'
+      scope: document
+      parse: hero_seat_by_you_label
+      rule: p title or text matches /(You)/i inside seat root
+    example_text: "2"
+    example_situation: cornwall (You) on seat 2
+    notes: >
+      data-testid user-avatar appears on every seat; first match was wrong (seat 1).
+      Use "(You)" in p title e.g. title="cornwall (You)".
+
+  - field: hero_to_act
+    seat: hero
+    description: Our turn to bet (fold/check/call)
+    seat_root: hero_seat_root
+    value:
+      selector: '[data-tcm-color*="global.player."]'
+      scope: inside seat_root
+      parse: tcm_color_rule
+      rule: contains global.player.in.container AND global.primary
+    example_text: null
+    example_situation: my turn with FOLD CHECK BET visible
+    notes: >
+      dom_probe: hero turn can show global.player.out.container WITH global.primary
+      (seat 1) or global.player.seat.container WITH global.primary.
+      hero_to_act = FOLD + CHECK|CALL|BET|RAISE and NOT wait_check_or_fold_only.
+      Orange ring (DOM) = on hero seat, div data-tcm-color contains
+      global.player.in.container OR global.player.out.container AND global.primary
+      (see user paste: css-5ad9nr out.container + primary + lottie ring). hero_to_act
+      requires hero_seat_acting AND real TCM row (FOLD+CALL or FOLD+CHECK+bet UI).
+      Wait = FOLD+CHECK only when hero_seat_acting is false. hero_street_bet = chips
+      in front of hero this street.
+
+  - field: opponent_folded
+    seat: table
+    description: Villain seat fold badge (avatar overlay)
+    seat_root: '[data-request-seat-anchor] not hero'
+    value:
+      selector: '[data-tcm-color*="fill.overlay.medium"] p[data-tcm-string="FOLD"]'
+      scope: inside opponent seat
+      parse: presence
+    example_text: FOLD on avatar overlay
+    example_situation: after fold vs raise
+    notes: Not the bottom-bar FOLD button. Exposes opponent_folded / hero_folded in DOM.
+
+  - field: opponent_checked
+    seat: table
+    description: Seat check badge after player checks
+    seat_root: '[data-request-seat-anchor]'
+    value:
+      selector: '[data-testid="check-action-ui"] [data-tcm-string="CHECK"]'
+      scope: inside seat (not bottom action bar)
+      parse: presence
+    example_text: CHECK chip on seat (data-tcm-color global.dark)
+    example_situation: villain checks first on turn
+    notes: >
+      Separate from hero action-bar CHECK. Exposes opponent_checked / hero_checked
+      and watch event opponent_checked.
+
+  - field: action_bar
+    seat: hero
+    description: Fold / check-call / bet-raise — sibling of seat block, not inside a seat
+    seat_root: 'button[data-tcm-string="FOLD"] parent (action row root)'
+    value:
+      selector: 'button[data-tcm-string]'
+      scope: inside action row
+      parse: data_tcm_string
+    example_text: "FOLD, CALL 4, RAISE presets +10s"
+    example_situation: facing bet — full paste in repo notes
+    notes: >
+      +10s timer button first. FOLD/CALL data-tcm-string. Custom raise
+      aria-label="Custom raise". Presets in div after custom (33-100%). Confirm RAISE
+      shadow button. Ignore duplicate preset row (global.status.won / css-jg0cuu).
+
+  - field: check_call_mode
+    seat: hero
+    description: CHECK vs CALL on middle action button
+    seat_root: null
+    value:
+      selector: 'button[data-tcm-string="CHECK"], button[data-tcm-string="CALL"]'
+      scope: document
+      parse: data_tcm_string
+    example_text: CHECK
+    example_situation: checked to me
+    notes: CALL variant when facing bet (expand screenshot for CALL + amount)
+
+  - field: to_call
+    seat: hero
+    description: Amount to call when facing bet
+    seat_root: null
+    value:
+      selector: 'button[data-tcm-string="CALL"]'
+      scope: document
+      parse: float
+      inner: 'p[data-tcm-color*="global.dark"] or button textContent'
+    example_text: "2"
+    example_situation: facing 2 dollar bet — FOLD / CALL 2 / RAISE
+    notes: Middle button poker.inline.call.surface; third data-tcm-string RAISE
+
+  - field: action_labels
+    seat: hero
+    description: FOLD, CHECK, CALL, BET, RAISE visible
+    seat_root: null
+    value:
+      selector: 'button[data-tcm-string]'
+      scope: document
+      parse: collect data-tcm-string values
+    example_text: "FOLD, CHECK"
+    example_situation: checked to me
+    notes: hero_to_act when these buttons exist (even outside seat anchors)
+
+  - field: raise_presets
+    seat: hero
+    description: Pot-fraction raise buttons when facing bet (not check-down yet)
+    seat_root: null
+    value:
+      selector: button containing p with /^\d+%$/ (33, 50, 75, 100)
+      scope: inside action bar (sibling of FOLD/CALL)
+      parse: preset_row
+    example_text: "100% / 18"
+    example_situation: facing bet, raise row visible
+    notes: >
+      Each preset button has RAISE label + p "100%" + p chip amount (18).
+      Custom raise button aria-label="Custom raise" nearby.
+
+  - field: board_card_count
+    seat: global
+    description: Community cards on board (count and identity)
+    seat_root: null
+    value:
+      selector: '[data-community-card-index]'
+      scope: document
+      parse: community_card_slot
+    example_text: "9s (first flop card alt 9S)"
+    example_situation: flop — index 0 parent, face img alt/rank+suit
+    notes: >
+      Each slot: div[data-community-card-index="0..4"]. Face-up img alt="9S" and
+      src .../frontFace/9S.png (tens use 10H not TH); back uses
+      data-tcm-asset="poker_face_down_card".
+      rebet_snapshot.js counts slots with a parsed frontFace/alt (not card back).
+
+# Label snapshots when you test (optional checklist)
+situations_to_capture:
+  - id: villain_turn
+    label: Villain's turn, we wait
+  - id: hero_check
+    label: Our turn, checked to us (CHECK / BET)
+  - id: hero_call
+    label: Our turn, facing bet (CALL + amount)
+  - id: showdown
+    label: Showdown / hand badge visible (if different DOM)

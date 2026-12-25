@@ -1,0 +1,8 @@
+Restart bots (stop old python + clear terminal + start):
+
+  .\tools\rc.ps1          Chrome tab
+  .\tools\rb.ps1          Brave tab
+  .\tools\rp.ps1          BravePrivate tab
+  .\tools\ra.ps1          Dashboard: runs rc/rb/rp in those 3 tabs
+
+Dashboard test screenshot (next win, any bb): .\tools\arm_next_win_screenshot.ps1

@@ -1,0 +1,77 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Browser: Chrome CDP :9222",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ". '${workspaceFolder}/tools/Set-TerminalLabel.ps1' -Label 'RebetKiller · Chrome window :9222'; & '${workspaceFolder}/tools/launch_chrome_cdp.ps1'"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "group": "rebet-browser"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Browser: Brave CDP :9223",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ". '${workspaceFolder}/tools/Set-TerminalLabel.ps1' -Label 'RebetKiller · Brave window :9223'; & '${workspaceFolder}/tools/launch_brave_cdp.ps1'"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "group": "rebet-browser"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Browser: Brave Private CDP :9224",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ". '${workspaceFolder}/tools/Set-TerminalLabel.ps1' -Label 'RebetKiller · Brave Private window :9224'; & '${workspaceFolder}/tools/launch_brave_private_cdp.ps1'"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "group": "rebet-browser"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Profit dashboard (update canvas)",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ". '${workspaceFolder}/tools/Set-TerminalLabel.ps1' -Label 'RebetKiller · Profit canvas'; Set-Location '${workspaceFolder}'; if (Test-Path .venv\\Scripts\\Activate.ps1) { . .venv\\Scripts\\Activate.ps1 }; python tools/strategy_profitability.py --update-canvas"
+      ],
+      "presentation": {
+        "reveal": "silent",
+        "panel": "shared",
+        "group": "rebet-tools"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

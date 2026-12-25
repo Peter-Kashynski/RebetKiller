@@ -1,0 +1,4 @@
+{
+  // Show our Set-TerminalLabel.ps1 name in the tab list (not just "python" / "powershell").
+  "terminal.integrated.tabs.title": "${sequence:0.9:terminalTitle|${process}}"
+}

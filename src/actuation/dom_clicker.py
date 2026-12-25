@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from src.decision.action import Action, ActionKind
+
+if TYPE_CHECKING:
+    from src.dom.rebet_reader import RebetDomReader
+
+_CLICK_JS = r"""
+((label) => {
+  const btn = document.querySelector('button[data-tcm-string="' + label + '"]');
+  if (!btn) return { ok: false, reason: 'missing', label };
+  const rect = btn.getBoundingClientRect();
+  if (!rect.width || !rect.height) return { ok: false, reason: 'not_visible', label };
+  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+    return { ok: false, reason: 'disabled', label };
+  }
+  btn.click();
+  return { ok: true, label };
+})
+"""
+
+_RAISE_JS = r"""
+(() => {
+  const btn =
+    document.querySelector('button[data-tcm-string="RAISE"]') ||
+    document.querySelector('button[data-tcm-string="BET"]');
+  if (!btn) return { ok: false, reason: 'missing', label: 'RAISE' };
+  const rect = btn.getBoundingClientRect();
+  if (!rect.width || !rect.height) return { ok: false, reason: 'not_visible', label: 'RAISE' };
+  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+    return { ok: false, reason: 'disabled', label: 'RAISE' };
+  }
+  const tag = btn.getAttribute('data-tcm-string');
+  btn.click();
+  return { ok: true, label: tag };
+})()
+"""
+
+_RAISE_BB_JS = r"""
+((bb) => {
+  const want = (String(bb).replace(/\.0$/, '') + 'bb').toLowerCase();
+  const clickBbPresetWith = (root, label) => {
+    if (!root) return false;
+    for (const btn of root.querySelectorAll('button')) {
+      const parts = [...btn.querySelectorAll('p')].map((p) => (p.textContent || '').trim());
+      const hitPart = parts.some((t) => t.toLowerCase() === label);
+      const raw = (btn.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (hitPart || raw.includes(label)) {
+        btn.click();
+        return true;
+      }
+    }
+    return false;
+  };
+  const tryLabels = [want];
+  for (const alt of ['2bb', '3bb', '4bb']) {
+    if (!tryLabels.includes(alt)) tryLabels.push(alt);
+  }
+  const pickPreset = () => {
+    const foldBtn = document.querySelector('button[data-tcm-string="FOLD"]');
+    const customRaise = document.querySelector('button[aria-label="Custom raise"]');
+    const presetContainer =
+      customRaise && customRaise.nextElementSibling ? customRaise.nextElementSibling : null;
+    for (const label of tryLabels) {
+      if (presetContainer && clickBbPresetWith(presetContainer, label)) return label;
+    }
+    let root = foldBtn && foldBtn.parentElement;
+    for (let i = 0; i < 12 && root; i++) {
+      for (const label of tryLabels) {
+        if (clickBbPresetWith(root, label)) return label;
+      }
+      root = root.parentElement;
+    }
+    for (const label of tryLabels) {
+      for (const btn of document.querySelectorAll('button')) {
+        const parts = [...btn.querySelectorAll('p')].map((p) => (p.textContent || '').trim());
+        if (parts.some((t) => t.toLowerCase() === label)) {
+          btn.click();
+          return label;
+        }
+      }
+    }
+    return null;
+  };
+  const clickRaiseOrBet = () => {
+    const betBtn =
+      document.querySelector('button[data-tcm-string="RAISE"]') ||
+      document.querySelector('button[data-tcm-string="BET"]');
+    if (!betBtn) return null;
+    const rect = betBtn.getBoundingClientRect();
+    const disabled = betBtn.disabled || betBtn.getAttribute('aria-disabled') === 'true';
+    if (rect.width > 0 && rect.height > 0 && !disabled) {
+      const tag = betBtn.getAttribute('data-tcm-string');
+      betBtn.click();
+      return tag;
+    }
+    return null;
+  };
+  const finish = (picked) => {
+    if (!picked) {
+      const tag = clickRaiseOrBet();
+      if (tag) {
+        return { ok: true, label: tag + '_fallback', reason: 'raise_bb_fallback_no_preset' };
+      }
+      return { ok: false, reason: 'no_bb_preset', label: want };
+    }
+    const tag = clickRaiseOrBet();
+    if (tag) {
+      return { ok: true, label: picked + '+' + tag, reason: 'raise_bb_preset' };
+    }
+    return { ok: true, label: picked, reason: 'raise_bb_preset_only' };
+  };
+
+  return new Promise((resolve) => {
+    const foldBtn = document.querySelector('button[data-tcm-string="FOLD"]');
+    const callBtn = document.querySelector('button[data-tcm-string="CALL"]');
+    const checkBtn = document.querySelector('button[data-tcm-string="CHECK"]');
+    const completeToBbRow = !!(foldBtn && callBtn && !checkBtn);
+    const customRaise = document.querySelector('button[aria-label="Custom raise"]');
+    const delays = [0, 120, 280];
+    let i = 0;
+    const step = () => {
+      if (i === 0 && completeToBbRow && customRaise) {
+        const r = customRaise.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) customRaise.click();
+      }
+      const picked = pickPreset();
+      if (picked || i >= delays.length - 1) {
+        resolve(finish(picked));
+        return;
+      }
+      i += 1;
+      setTimeout(step, delays[i]);
+    };
+    step();
+  });
+})
+"""
+
+_POT_PERCENT_RAISE_JS = r"""
+((pct) => {
+  const frac = String(pct) + '%';
+  const clickPctPreset = (root) => {
+    if (!root) return false;
+    for (const btn of root.querySelectorAll('button')) {
+      const parts = [...btn.querySelectorAll('p')].map((p) => (p.textContent || '').trim());
+      if (parts.includes(frac)) {
+        btn.click();
+        return true;
+      }
+    }
+    return false;
+  };
+  const pickPreset = () => {
+    const foldBtn = document.querySelector('button[data-tcm-string="FOLD"]');
+    const customRaise = document.querySelector('button[aria-label="Custom raise"]');
+    const presetContainer =
+      customRaise && customRaise.nextElementSibling ? customRaise.nextElementSibling : null;
+    if (presetContainer && clickPctPreset(presetContainer)) return true;
+    let root = foldBtn && foldBtn.parentElement;
+    for (let i = 0; i < 12 && root; i++) {
+      if (clickPctPreset(root)) return true;
+      root = root.parentElement;
+    }
+    for (const btn of document.querySelectorAll('button')) {
+      const parts = [...btn.querySelectorAll('p')].map((p) => (p.textContent || '').trim());
+      if (parts.includes(frac)) {
+        btn.click();
+        return true;
+      }
+    }
+    return false;
+  };
+  const clickRaiseOrBet = () => {
+    const betBtn =
+      document.querySelector('button[data-tcm-string="RAISE"]') ||
+      document.querySelector('button[data-tcm-string="BET"]');
+    if (!betBtn) return null;
+    const rect = betBtn.getBoundingClientRect();
+    const disabled = betBtn.disabled || betBtn.getAttribute('aria-disabled') === 'true';
+    if (rect.width > 0 && rect.height > 0 && !disabled) {
+      const tag = betBtn.getAttribute('data-tcm-string');
+      betBtn.click();
+      return tag;
+    }
+    return null;
+  };
+  const failReason = 'no_' + pct + 'pct_preset';
+  const finish = (picked) => {
+    if (!picked) return { ok: false, reason: failReason, label: frac };
+    const tag = clickRaiseOrBet();
+    if (tag) {
+      return { ok: true, label: frac + '+' + tag, reason: 'raise_pot_percent_preset' };
+    }
+    return { ok: true, label: frac, reason: 'raise_pot_percent_preset_only' };
+  };
+
+  return new Promise((resolve) => {
+    const foldBtn = document.querySelector('button[data-tcm-string="FOLD"]');
+    const callBtn = document.querySelector('button[data-tcm-string="CALL"]');
+    const checkBtn = document.querySelector('button[data-tcm-string="CHECK"]');
+    const customRaise = document.querySelector('button[aria-label="Custom raise"]');
+    const needsCustomOpen = !!(foldBtn && customRaise && (callBtn || checkBtn));
+    const delays = [0, 120, 280];
+    let i = 0;
+    const step = () => {
+      if (i === 0 && needsCustomOpen) {
+        const r = customRaise.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) customRaise.click();
+      }
+      const picked = pickPreset();
+      if (picked || i >= delays.length - 1) {
+        resolve(finish(picked));
+        return;
+      }
+      i += 1;
+      setTimeout(step, delays[i]);
+    };
+    step();
+  });
+})
+"""
+
+_BET_HALF_POT_JS = r"""
+(() => {
+  const frac = '50%';
+  const clickHalfPreset = (root) => {
+    if (!root) return false;
+    for (const btn of root.querySelectorAll('button')) {
+      const parts = [...btn.querySelectorAll('p')].map((p) => (p.textContent || '').trim());
+      if (parts.includes(frac)) {
+        btn.click();
+        return true;
+      }
+    }
+    return false;
+  };
+  let picked = false;
+  const customRaise = document.querySelector('button[aria-label="Custom raise"]');
+  const presetContainer =
+    customRaise && customRaise.nextElementSibling ? customRaise.nextElementSibling : null;
+  if (presetContainer) picked = clickHalfPreset(presetContainer);
+  if (!picked) {
+    const foldBtn = document.querySelector('button[data-tcm-string="FOLD"]');
+    let root = foldBtn && foldBtn.parentElement;
+    for (let i = 0; i < 12 && root && !picked; i++) {
+      picked = clickHalfPreset(root);
+      root = root.parentElement;
+    }
+  }
+  if (!picked) return { ok: false, reason: 'no_50pct_preset', label: '50%' };
+  const betBtn =
+    document.querySelector('button[data-tcm-string="BET"]') ||
+    document.querySelector('button[data-tcm-string="RAISE"]');
+  if (betBtn) {
+    const rect = betBtn.getBoundingClientRect();
+    const disabled = betBtn.disabled || betBtn.getAttribute('aria-disabled') === 'true';
+    if (rect.width > 0 && rect.height > 0 && !disabled) {
+      const tag = betBtn.getAttribute('data-tcm-string');
+      betBtn.click();
+      return { ok: true, label: tag + '+50%', reason: 'bet_half_pot' };
+    }
+  }
+  // ReBet often submits the bet on the 50% preset click alone.
+  return { ok: true, label: '50%', reason: 'bet_half_pot_preset' };
+})()
+"""
+
+
+@dataclass(frozen=True)
+class DomClickResult:
+    ok: bool
+    label: str | None = None
+    reason: str | None = None
+
+
+def _button_label(action: Action) -> str | None:
+    if action.kind == ActionKind.CHECK:
+        return "CHECK"
+    if action.kind == ActionKind.CALL:
+        return "CALL"
+    if action.kind == ActionKind.FOLD:
+        return "FOLD"
+    if action.kind == ActionKind.RAISE:
+        return "RAISE"
+    return None
+
+
+def execute_dom_action(
+    reader: RebetDomReader,
+    action: Action,
+    *,
+    check_call_mode: str | None,
+    dry_run: bool = True,
+) -> DomClickResult | None:
+    del check_call_mode
+    if action.kind == ActionKind.NONE:
+        return None
+
+    if dry_run:
+        if action.kind == ActionKind.BET_HALF_POT:
+            return DomClickResult(ok=True, label="50%+BET", reason="dry_run")
+        if action.kind == ActionKind.BET_POT_PERCENT:
+            pct = action.raise_pot_percent or 75
+            return DomClickResult(ok=True, label=f"{pct}%+BET", reason="dry_run")
+        if action.kind == ActionKind.RAISE:
+            if action.raise_pot_percent is not None:
+                return DomClickResult(
+                    ok=True,
+                    label=f"{action.raise_pot_percent}%+RAISE",
+                    reason="dry_run",
+                )
+            if action.raise_to_bb is not None:
+                bb = int(action.raise_to_bb) if action.raise_to_bb == int(action.raise_to_bb) else action.raise_to_bb
+                return DomClickResult(ok=True, label=f"{bb}bb+RAISE", reason="dry_run")
+            return DomClickResult(ok=True, label="RAISE", reason="dry_run")
+        label = _button_label(action)
+        if label:
+            return DomClickResult(ok=True, label=label, reason="dry_run")
+        return DomClickResult(ok=False, reason="unsupported_action")
+
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        if action.kind == ActionKind.BET_HALF_POT:
+            raw = session.evaluate(_BET_HALF_POT_JS)
+        elif action.kind == ActionKind.BET_POT_PERCENT:
+            pct = int(action.raise_pot_percent or 75)
+            raw = session.evaluate(f"({_POT_PERCENT_RAISE_JS})({pct!r})")
+        elif action.kind == ActionKind.RAISE:
+            if action.raise_pot_percent is not None:
+                raw = session.evaluate(
+                    f"({_POT_PERCENT_RAISE_JS})({int(action.raise_pot_percent)!r})"
+                )
+            elif action.raise_to_bb is not None:
+                bb = action.raise_to_bb
+                bb_lit = int(bb) if bb == int(bb) else bb
+                raw = session.evaluate(f"({_RAISE_BB_JS})({bb_lit!r})")
+            else:
+                raw = session.evaluate(_RAISE_JS)
+        else:
+            label = _button_label(action)
+            if not label:
+                return DomClickResult(ok=False, reason="unsupported_action")
+            raw = session.evaluate(f"({_CLICK_JS})({label!r})")
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("label")) if raw.get("label") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    if raw is None:
+        return DomClickResult(ok=False, reason="cdp_undefined")
+    return DomClickResult(ok=False, reason="bad_cdp_response")

@@ -1,0 +1,93 @@
+import json
+import tempfile
+from pathlib import Path
+
+from src.stats.strategy_pnl import LEGACY_HAND_PNL_DAY, aggregate_strategy_pnl
+
+
+def test_daily_buckets_by_utc_date():
+    lines = [
+        {
+            "event": "session_start",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2025-12-24T10:00:00+00:00",
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2025-12-24T10:05:00+00:00",
+            "profit_chips": 2.0,
+            "profit_bb": 4.0,
+            "bb_size": 0.5,
+            "hero_saw_flop": True,
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2025-12-25T08:00:00+00:00",
+            "profit_chips": -0.5,
+            "profit_bb": -1.0,
+            "bb_size": 0.5,
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "profit_chips": 1.0,
+            "profit_bb": 2.0,
+            "bb_size": 0.5,
+        },
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        for row in lines:
+            f.write(json.dumps(row) + "\n")
+        path = Path(f.name)
+
+    report = aggregate_strategy_pnl(path, chip_usd_per_chip=1.0)
+    d = {x.date: x for x in report.sorted_daily()}
+    assert d["2025-12-24"].hands == 1
+    assert d["2025-12-24"].profit_bb == 4.0
+    assert d["2025-12-24"].flop_hands == 1
+    dec25 = next(d for d in report.sorted_daily() if d.date.endswith("12-25"))
+    assert dec25.date == "2026-12-25"
+    assert dec25.hands == 2
+    assert dec25.profit_bb == 1.0
+    payload = report.to_dict()
+    assert payload["daily"][0]["date"] == "2025-12-24"
+    assert payload["daily"][0]["profit_usd"] == 2.0
+
+
+def test_same_month_day_different_year_merges_for_display():
+    """2025-12-25 and 2026-12-25 must be one daily bucket (chart labels use MM-DD)."""
+    lines = [
+        {
+            "event": "session_start",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2025-12-25T10:00:00+00:00",
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2025-12-25T10:01:00+00:00",
+            "profit_chips": 1.0,
+            "profit_bb": 2.0,
+            "bb_size": 0.5,
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2026-12-25T18:01:00+00:00",
+            "profit_chips": 0.0,
+            "profit_bb": 0.0,
+            "bb_size": 0.5,
+        },
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        for row in lines:
+            f.write(json.dumps(row) + "\n")
+        path = Path(f.name)
+
+    daily = aggregate_strategy_pnl(path).sorted_daily()
+    assert len(daily) == 1
+    assert daily[0].date == "2026-12-25"
+    assert daily[0].hands == 2
+    assert daily[0].profit_bb == 2.0

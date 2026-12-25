@@ -1,0 +1,5 @@
+{
+  "description": "8-max ReBet seat anchors 1-8 clockwise. Set button_anchor from the dealer seat when known; if null, infer from SB/BB posts at hand start.",
+  "button_anchor": null,
+  "seat_anchors_clockwise": [1, 2, 3, 4, 5, 6, 7, 8]
+}

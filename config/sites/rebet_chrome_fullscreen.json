@@ -1,0 +1,24 @@
+{
+  "name": "rebet_chrome_fullscreen",
+  "description": "Chrome F11 on one monitor — capture is the full monitor. Calibrate regions using tools/snapshot_live.py then debug_regions.py.",
+  "capture": {
+    "monitor_index": 1,
+    "region": null,
+    "table_slot": null
+  },
+  "regions": {
+    "pot": [0.46, 0.44, 0.08, 0.08],
+    "board": [0.25, 0.33, 0.50, 0.22],
+    "hero_avatar": [0.38, 0.72, 0.12, 0.12],
+    "hero_cards": [0.40, 0.68, 0.20, 0.14],
+    "action_bar": [0.52, 0.78, 0.46, 0.18],
+    "button_fold": [0.53, 0.84, 0.09, 0.08],
+    "button_check_call": [0.63, 0.84, 0.10, 0.08],
+    "button_bet_raise": [0.74, 0.84, 0.10, 0.08]
+  },
+  "vision": {
+    "hero_turn_min_button_score": 0.04,
+    "board_card_min_area_ratio": 0.0005,
+    "board_card_max_area_ratio": 0.02
+  }
+}
