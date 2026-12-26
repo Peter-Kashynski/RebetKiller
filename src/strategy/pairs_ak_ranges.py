@@ -6,6 +6,7 @@ from enum import Enum
 
 from src.poker.hole_cards import hole_cards_key
 from src.poker.range_build import (
+    all_pairs,
     pairs_at_least,
     pairs_between,
     suited_aces,
@@ -25,6 +26,15 @@ AK_HANDS: frozenset[str] = frozenset({"AKs", "AKo"})
 SUITED_CONNECTORS: frozenset[str] = suited_connectors_at_least("4") - AK_HANDS
 SUITED_ACES: frozenset[str] = suited_aces() - AK_HANDS
 SPECULATIVE_SUITED: frozenset[str] = union(SUITED_CONNECTORS, SUITED_ACES)
+
+# Cheap call vs short preflop jam (≤4× hero committed): pairs + all Ax s + QJs tier.
+SHORT_JAM_PREFLOP_CALL: frozenset[str] = union(
+    all_pairs(),
+    suited_aces(),
+    frozenset({"AKo", "AQo", "KQo", "QJo", "KQs", "QJs"}),
+)
+
+SHORT_JAM_MAX_COMMIT_MULTIPLIER = 4
 
 PLAYABLE: frozenset[str] = union(
     SMALL_PAIRS, PREMIUM_PAIRS, AK_HANDS, SPECULATIVE_SUITED

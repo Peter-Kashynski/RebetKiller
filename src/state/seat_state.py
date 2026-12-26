@@ -11,6 +11,7 @@ class SeatSnapshot:
     anchor: str
     occupied: bool = False
     stack: float | None = None
+    pot_award: float | None = None
     street_bet: float | None = None
     folded: bool = False
     checked: bool = False

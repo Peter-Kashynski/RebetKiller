@@ -223,6 +223,22 @@ def test_out_of_range_fold_preflop():
 
 
 def test_premium_top_set_flop_check_vs_bet():
+    limped_bet = HandSnapshot(
+        street="flop",
+        board_card_count=3,
+        pot=24.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        hero_hole_cards=["Qh", "Qs"],
+        board_cards=["Qd", "5s", "2c"],
+        seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
+    )
+    lead = decide_pairs_ak_strategy(limped_bet)
+    assert lead.kind == ActionKind.BET_POT_PERCENT
+    assert lead.raise_pot_percent == 75
+    assert "premium_top_set_flop_limped_bet" in lead.reason
+
     check = HandSnapshot(
         street="flop",
         board_card_count=3,
@@ -232,6 +248,7 @@ def test_premium_top_set_flop_check_vs_bet():
         check_call_mode="check",
         hero_hole_cards=["Qh", "Qs"],
         board_cards=["Qd", "5s", "2c"],
+        preflop_raiser_anchor="3",
         seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
     )
     flop_check = decide_pairs_ak_strategy(check)
@@ -319,6 +336,7 @@ def test_premium_overcard_set_bets_33_and_xr_100():
         check_call_mode="check",
         hero_hole_cards=["Qh", "Qs"],
         board_cards=["Qd", "2s", "Kc"],
+        preflop_raiser_anchor="1",
         seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
     )
     lead = decide_pairs_ak_strategy(bet)
@@ -379,6 +397,22 @@ def test_premium_top_set_xr_75():
 
 
 def test_set_flop_check_then_raise():
+    snap_lead = HandSnapshot(
+        street="flop",
+        board_card_count=3,
+        pot=24.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        hero_hole_cards=["7h", "7c"],
+        board_cards=["7d", "2s", "9c"],
+        seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
+    )
+    limped = decide_pairs_ak_strategy(snap_lead)
+    assert limped.kind == ActionKind.BET_POT_PERCENT
+    assert limped.raise_pot_percent == 75
+    assert "set_flop_limped_bet" in limped.reason
+
     snap_check = HandSnapshot(
         street="flop",
         board_card_count=3,
@@ -388,6 +422,7 @@ def test_set_flop_check_then_raise():
         check_call_mode="check",
         hero_hole_cards=["7h", "7c"],
         board_cards=["7d", "2s", "9c"],
+        preflop_raiser_anchor="1",
         seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
     )
     assert decide_pairs_ak_strategy(snap_check).kind == ActionKind.CHECK
@@ -563,7 +598,7 @@ def test_ak_value_calls_when_facing_shove_no_raise_button():
         action_labels=["FOLD", "CALL"],
         check_call_mode="call",
         hero_hole_cards=["Ah", "Kd"],
-        board_cards=["8d", "As", "Ac", "7d", "Kc"],
+        board_cards=["8d", "As", "7d", "2c", "3h"],
         seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=35.0, is_hero=True)},
     )
     action = decide_pairs_ak_strategy(snap)
@@ -750,7 +785,8 @@ def test_four_straight_board_without_top_checkdown():
     )
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.FOLD
-    assert "spec_straight_4board_no_top" in act.reason
+    # Two pair on 4-straight board uses scary check-down (not half-pot passive).
+    assert "two_pair_scary" in act.reason
 
 
 def test_combo_draw_counts_both_out_types():

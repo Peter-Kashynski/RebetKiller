@@ -5,17 +5,33 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from src.config import ROOT
 
 UNDATED_DAY_KEY = "__undated__"
-# hand_pnl rows without ts (UTC calendar day for this project session).
+# hand_pnl rows without ts — bucket on this ISO date.
 LEGACY_HAND_PNL_DAY = "2026-12-25"
-# Profitability canvas: every winning hand above this (bb) gets a screenshot slot.
-DAILY_BIG_HAND_MIN_BB = 50.0
+
+
+def _pnl_daily_timezone():
+    """US Eastern for daily rows (hand_pnl ts is UTC). Falls back if tzdata missing (Windows)."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo("America/New_York")
+    except Exception:
+        return timezone(timedelta(hours=-5))
+
+
+PNL_DAILY_TIMEZONE = _pnl_daily_timezone()
+# Profitability canvas: hero won the pot and profit above this (bb) → screenshot.
+DAILY_BIG_HAND_MIN_BB = 20.0
+# Chrome / Brave / Private tables: 100 chip buy-in, ~80 chip top-up rebuy.
+TABLE_BUY_IN_CHIPS = 100.0
+TABLE_REBUY_CHIPS = 80.0
 
 from src.strategy.strategy_names import normalize_strategy_for_stats
 
@@ -80,7 +96,7 @@ class PnlReport:
     _hand_pnl_seq: int = 0
 
     def sorted_daily(self) -> list[DayPnlSummary]:
-        """One row per UTC month-day so clock-skew years do not duplicate chart columns."""
+        """One row per month-day (report TZ) so clock-skew years do not duplicate chart columns."""
         merged: dict[str, DayPnlSummary] = {}
         for row in self.daily.values():
             iso = LEGACY_HAND_PNL_DAY if row.date == UNDATED_DAY_KEY else row.date
@@ -110,7 +126,7 @@ class PnlReport:
         return sorted(merged.values(), key=lambda r: r.date)
 
     def daily_top_wins(self) -> dict[str, list[dict[str, Any]]]:
-        """All winning hands over DAILY_BIG_HAND_MIN_BB per UTC day (merged month-day buckets)."""
+        """All winning hands over DAILY_BIG_HAND_MIN_BB per report day (merged month-day buckets)."""
         groups: dict[str, list[BigWinHand]] = {}
         for win in self.big_wins:
             bucket = _day_bucket(win.day)
@@ -194,18 +210,18 @@ def _day_key_from_record(rec: dict[str, Any]) -> str:
     ts = rec.get("ts")
     if not ts or not isinstance(ts, str):
         return LEGACY_HAND_PNL_DAY
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(PNL_DAILY_TIMEZONE).date()
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        day = dt.astimezone(timezone.utc).date()
+        day = dt.astimezone(PNL_DAILY_TIMEZONE).date()
     except ValueError:
         if len(ts) >= 10 and ts[4] == "-" and ts[7] == "-":
             day = datetime.fromisoformat(ts[:10]).date()
         else:
             return LEGACY_HAND_PNL_DAY
-    # Mis-set system clocks can log hand_pnl in the future; bucket with today (UTC).
+    # Mis-set clocks can log hand_pnl in the future; bucket with today (report TZ).
     if day > today:
         return today.isoformat()
     return day.isoformat()
@@ -301,8 +317,8 @@ def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
             profit_chips = min(profit_chips, stack_delta)
             profit_bb = profit_chips / bb
     elif profit_chips > 0 and max_pot is None and buy_ex < 0.01:
-        # Legacy rows before hand_max_pot — only remove huge single-hand spikes (rebuys).
-        if profit_bb > 80.0:
+        # Legacy rows before hand_max_pot — table rebuy (~80 chips @ 100 max buy-in).
+        if profit_chips >= TABLE_REBUY_CHIPS * 0.9:
             profit_chips = 0.0
             profit_bb = 0.0
 
@@ -319,6 +335,8 @@ def _apply_hand_pnl_record(
     if rec.get("event") == "session_start" and rec.get("strategy"):
         found_default = normalize_strategy_for_stats(str(rec["strategy"]))
         report.default_strategy = found_default
+        return found_default
+    if rec.get("event") == "top_up":
         return found_default
     if rec.get("event") != "hand_pnl":
         return found_default
@@ -354,23 +372,25 @@ def _apply_hand_pnl_record(
         else:
             day.losses += 1
         day_key = _day_key_from_record(rec)
-        test_capture = bool(rec.get("dashboard_screenshot"))
-        if profit_bb > DAILY_BIG_HAND_MIN_BB or test_capture:
-            hist = rec.get("hand_history")
+        if rec.get("skip_daily_top_wins"):
+            pass
+        elif profit_bb > DAILY_BIG_HAND_MIN_BB and profit_chips > 0:
             shot = rec.get("win_screenshot")
-            report.big_wins.append(
-                BigWinHand(
-                    day=day_key,
-                    profit_bb=profit_bb,
-                    profit_chips=profit_chips,
-                    hand_max_pot=float(rec.get("hand_max_pot") or 0.0),
-                    hand_number=rec.get("hand_number"),
-                    hand_history=str(hist) if hist else None,
-                    win_screenshot=str(shot) if shot else None,
-                    log_seq=log_seq,
-                    dashboard_test_capture=test_capture,
+            if shot and _screenshot_data_url(str(shot)):
+                hist = rec.get("hand_history")
+                report.big_wins.append(
+                    BigWinHand(
+                        day=day_key,
+                        profit_bb=profit_bb,
+                        profit_chips=profit_chips,
+                        hand_max_pot=float(rec.get("hand_max_pot") or 0.0),
+                        hand_number=rec.get("hand_number"),
+                        hand_history=str(hist) if hist else None,
+                        win_screenshot=str(shot),
+                        log_seq=log_seq,
+                        dashboard_test_capture=bool(rec.get("dashboard_screenshot")),
+                    )
                 )
-            )
 
     return found_default
 

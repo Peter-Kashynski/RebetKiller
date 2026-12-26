@@ -1,0 +1,177 @@
+from src.state.hand_state import HandSnapshot
+from src.state.seat_state import SeatSnapshot
+from src.stats.win_screenshot import (
+    ShowdownShotBuffer,
+    dashboard_showdown_capture_ready,
+    hand_reached_showdown,
+    rebet_hand_settled,
+    rebet_payout_frame_ready,
+    river_showdown_both_hands_visible,
+    showdown_frame_ready,
+    table_at_showdown,
+    table_showdown_frame_ready,
+)
+
+
+def _snap(**kwargs) -> HandSnapshot:
+    base = dict(
+        street="river",
+        board_card_count=5,
+        pot=20.0,
+        hero_to_act=False,
+        action_labels=[],
+        check_call_mode=None,
+        hero_folded=False,
+        board_cards=["Ah", "Kd", "Qc", "Js", "9h"],
+        hero_hole_cards=["Ac", "As"],
+    )
+    base.update(kwargs)
+    return HandSnapshot(**base)
+
+
+def test_showdown_villain_cards():
+    assert hand_reached_showdown(
+        _snap(opponent_hole_cards=["Kh", "Kc"])
+    )
+
+
+def test_showdown_river_hero_still_in():
+    assert hand_reached_showdown(_snap())
+
+
+def test_not_showdown_folded():
+    assert not hand_reached_showdown(_snap(hero_folded=True))
+
+
+def test_rebet_payout_without_both_hands_not_capture_ready():
+    snap = _snap(
+        hero_folded=True,
+        hero_hole_cards=[],
+        street="river",
+        board_card_count=5,
+        board_cards=["Qc", "2d", "7h", "9h", "3s"],
+        pot_displayed=0.0,
+        showdown_payout_visible=True,
+        showdown_pot_award=42.43,
+        opponent_hole_cards=["Kh", "Kc"],
+    )
+    assert rebet_hand_settled(snap)
+    assert rebet_payout_frame_ready(snap)
+    assert not river_showdown_both_hands_visible(snap)
+    assert not dashboard_showdown_capture_ready(snap)
+    assert not hand_reached_showdown(snap)
+
+
+def test_dashboard_showdown_both_hands_on_river():
+    snap = _snap(
+        opponent_hole_cards=["Kh", "Kc"],
+        seats={
+            "2": SeatSnapshot(
+                anchor="2",
+                occupied=True,
+                hole_cards=["Ac", "As"],
+                is_hero=True,
+            ),
+            "4": SeatSnapshot(
+                anchor="4", occupied=True, hole_cards=["Kh", "Kc"]
+            ),
+        },
+    )
+    assert river_showdown_both_hands_visible(snap)
+    assert dashboard_showdown_capture_ready(snap)
+
+
+def test_payout_visible_with_center_pot_still_counts():
+    snap = _snap(
+        street="river",
+        board_card_count=5,
+        board_cards=["Qc", "2d", "7h", "9h", "3s"],
+        pot_displayed=11.21,
+        showdown_payout_visible=True,
+        showdown_pot_award=11.21,
+    )
+    assert rebet_payout_frame_ready(snap)
+
+
+def test_turn_with_cards_visible_not_settled_without_payout():
+    snap = _snap(
+        street="turn",
+        board_card_count=4,
+        board_cards=["Qc", "2d", "7h", "9h"],
+        opponent_hole_cards=["Kh", "Kc"],
+    )
+    assert not rebet_hand_settled(snap)
+    assert not table_showdown_frame_ready(snap)
+
+
+def test_all_in_flop_cards_visible_not_showdown():
+    """Flop all-in runout shows both hands; river must complete first."""
+    snap = _snap(
+        street="flop",
+        board_card_count=3,
+        board_cards=["9h", "4c", "Ks"],
+        opponent_hole_cards=["Kh", "Jd"],
+        hero_hole_cards=["As", "Ac"],
+    )
+    assert not hand_reached_showdown(snap)
+    assert not showdown_frame_ready(snap)
+
+
+def test_turn_four_board_cards_not_showdown():
+    snap = _snap(
+        street="turn",
+        board_card_count=4,
+        board_cards=["10s", "Jc", "9d", "Qc"],
+        hero_hole_cards=["Qh", "Kd"],
+        action_labels=["FOLD", "CHECK"],
+    )
+    assert not hand_reached_showdown(snap)
+    assert not showdown_frame_ready(snap)
+
+
+def test_river_facing_call_not_showdown_frame():
+    snap = _snap(
+        street="river",
+        board_card_count=5,
+        board_cards=["10s", "Jc", "9d", "Qc", "9h"],
+        hero_hole_cards=["Qh", "Kd"],
+        hero_to_act=True,
+        action_labels=["FOLD", "CALL"],
+        to_call=6.7,
+    )
+    assert hand_reached_showdown(snap)
+    assert not showdown_frame_ready(snap)
+
+
+def test_board_count_mismatch_not_dealt():
+    snap = _snap(
+        street="river",
+        board_card_count=5,
+        board_cards=["10s", "Jc", "9d", "Qc"],
+        hero_hole_cards=["Qh", "Kd"],
+    )
+    assert not hand_reached_showdown(snap)
+
+
+def test_frame_ready_villain_cards():
+    assert showdown_frame_ready(_snap(opponent_hole_cards=["Kh", "Kc"]))
+
+
+def test_frame_ready_full_board():
+    assert showdown_frame_ready(_snap(board_cards=["Ah"] * 5))
+
+
+def test_showdown_buffer_pending_for_hand():
+    buf = ShowdownShotBuffer()
+    buf.hand_number = 4
+    buf.relative_path = "runs/hand_shots/x.png"
+    buf.showdown_test_frame = True
+    assert buf.pending_for_hand(4, showdown_test_only=True) == "runs/hand_shots/x.png"
+    assert buf.take_for_hand(4, showdown_test_only=True) == "runs/hand_shots/x.png"
+    assert buf.pending_for_hand(4) is None
+
+    buf.hand_number = 6
+    buf.relative_path = "runs/hand_shots/y.png"
+    buf.showdown_test_frame = False
+    assert buf.pending_for_hand(6) == "runs/hand_shots/y.png"
+    assert buf.pending_for_hand(6, showdown_test_only=True) is None

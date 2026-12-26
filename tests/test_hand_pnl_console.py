@@ -37,6 +37,6 @@ def test_show_preflop_steal_and_call_fold_wars():
     assert hand_pnl_console_visible(
         saw_flop=False, profit_chips=-3.0, bb_size=bb, hero_invested_chips=3.0
     )
-    assert hand_pnl_console_visible(
+    assert not hand_pnl_console_visible(
         saw_flop=True, profit_chips=0.0, bb_size=bb, hero_invested_chips=0.0
     )

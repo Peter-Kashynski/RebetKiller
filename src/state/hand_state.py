@@ -38,6 +38,10 @@ class HandSnapshot:
     # "called" | "check_check" after QQ+ top-set flop line
     premium_top_set_flop_line: str | None = None
     hero_bb_limped_pot: bool = False
+    # ReBet hand-over UI: white stack + yellow pot under winner (global.light).
+    showdown_payout_visible: bool = False
+    showdown_winner_anchor: str | None = None
+    showdown_pot_award: float | None = None
     confidence: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

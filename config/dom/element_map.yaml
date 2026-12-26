@@ -115,16 +115,18 @@ fields:
 
   - field: seat_vacant
     seat: "4"
-    description: Empty seat invite chip (no player)
-    seat_root: '[data-request-seat-anchor="4"]'
+    description: Empty seat chip (no player) — click to sit
+    seat_root: '[data-request-seat-anchor="{n}"][data-seat-chip-target="{n}"]'
     value:
       selector: 'p[data-tcm-color*="global.light"]'
       scope: inside seat_root
       parse: presence
-      rule: text equals Invite (case insensitive)
-    example_text: Invite
-    example_situation: open seat — overlay fill.overlay.medium, no avatar/stack row
-    notes: No user-avatar, no hole cards, no 98.00 stack row.
+      rule: label Invite or SIT (case insensitive)
+    example_text: SIT
+    example_situation: open seat — fill.overlay.medium chip, seat number span
+    notes: >
+      Click the seat root (data-request-seat-anchor + data-seat-chip-target).
+      rebet_snapshot.js treats Invite/SIT as vacant. No avatar/stack row.
 
   # --- EXAMPLE — seat stack seat 2 (hero) ---
   - field: seat_stack
@@ -305,6 +307,53 @@ fields:
       data-tcm-asset="poker_face_down_card".
       rebet_snapshot.js counts slots with a parsed frontFace/alt (not card back).
 
+  - field: take_seat
+    seat: hero
+    description: Confirm sit after clicking vacant SIT chip
+    seat_root: null
+    value:
+      selector: 'button[data-tcm-anchor="true"]'
+      scope: document
+      parse: presence
+      rule: button text contains TAKE THE SEAT (case insensitive)
+    example_text: TAKE THE SEAT
+    example_situation: modal after clicking empty seat chip
+    notes: >
+      No data-tcm-string on this control — match visible label TAKE THE SEAT on
+      MuiButtonBase-root. Same dialog as intended_stack — slider defaults to max;
+      top-up only clicks TAKE THE SEAT (no slider change).
+
+  - field: intended_stack
+    seat: hero
+    description: Buy-in amount on seat dialog (defaults to table max)
+    seat_root: null
+    value:
+      selector: 'p[data-tcm-string="INTENDED_STACK"]'
+      scope: form ancestor of take_seat
+      parse: float
+      rule: max from input[type=range] aria-valuemax or "(min: X / max: Y)" helper text
+    example_text: "100 (max), (min: 25 / max: 100)"
+    example_situation: after clicking vacant SIT chip
+    notes: >
+      Top-up sets slider + text input to aria-valuemax before TAKE THE SEAT.
+      Threshold (e.g. 80%) uses this max; config top_up_buy_in_chips is fallback
+      while seated (e.g. 100).
+
+  - field: leave_seat
+    seat: hero
+    description: Leave table after folding — bottom-right inline button
+    seat_root: null
+    value:
+      selector: 'button[data-tcm-string="LEAVE_SEAT"]'
+      scope: document
+      parse: presence
+    example_text: LEAVE SEAT
+    example_situation: hero folded — not the action-bar FOLD button
+    notes: >
+      Visible only when folded out of the current hand. Click via CDP
+      data-tcm-string LEAVE_SEAT (poker.inline.call.surface). First step of
+      leave-and-rebuy top-up when stack below buy-in threshold.
+
 # Label snapshots when you test (optional checklist)
 situations_to_capture:
   - id: villain_turn
@@ -314,4 +363,6 @@ situations_to_capture:
   - id: hero_call
     label: Our turn, facing bet (CALL + amount)
   - id: showdown
-    label: Showdown / hand badge visible (if different DOM)
+    label: Hand over — winner seat has white stack (global.text.light) + yellow
+      pot won under name (global.light numeric, not Invite). rebet_snapshot
+      showdown_payout_visible / seat pot_award.

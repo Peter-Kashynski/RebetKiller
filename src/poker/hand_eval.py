@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter
+from itertools import combinations
 
 from src.poker.hand_strength import card_rank
+from src.poker.board_texture import board_double_paired
 
 
 def pocket_pair_rank(hole_cards: list[str]) -> int | None:
@@ -45,16 +47,163 @@ def _all_cards(hole_cards: list[str], board_cards: list[str]) -> list[tuple[int,
 
 
 def has_full_house_or_better(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    return (
+        hero_full_house_trips_pair(hole_cards=hole_cards, board_cards=board_cards)
+        is not None
+        or _hero_has_quads_or_better(hole_cards=hole_cards, board_cards=board_cards)
+    )
+
+
+def _five_card_full_house(combo: list[tuple[int, str]]) -> tuple[int, int] | None:
+    rc = Counter(r for r, _ in combo)
+    counts = sorted(rc.values(), reverse=True)
+    if not (counts[0] == 3 and len(counts) > 1 and counts[1] >= 2):
+        return None
+    trips = max(r for r, c in rc.items() if c == 3)
+    pair = max(r for r, c in rc.items() if c >= 2 and r != trips)
+    return (trips, pair)
+
+
+def _hero_has_quads_or_better(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     cards = _all_cards(hole_cards, board_cards)
     if len(cards) < 5:
         return False
     rank_counts = Counter(r for r, _ in cards)
     counts = sorted(rank_counts.values(), reverse=True)
-    if counts[0] >= 4:
-        return True
-    if counts[0] >= 3 and len(counts) > 1 and counts[1] >= 2:
-        return True
-    return False
+    return counts[0] >= 4
+
+
+def hero_full_house_trips_pair(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> tuple[int, int] | None:
+    """Best full house (trips_rank, pair_rank) from hole+board, or None if quads+ or no FH."""
+    cards = _all_cards(hole_cards, board_cards)
+    if len(cards) < 5:
+        return None
+    best: tuple[int, int] | None = None
+    for combo in combinations(cards, 5):
+        fh = _five_card_full_house(list(combo))
+        if fh is None:
+            continue
+        if best is None or fh > best:
+            best = fh
+    return best
+
+
+def nut_full_house_on_double_paired_board(board_cards: list[str]) -> tuple[int, int] | None:
+    """Highest possible full house on a double-paired board (any two hole cards)."""
+    if not board_double_paired(board_cards):
+        return None
+    counts = Counter(_board_ranks(board_cards))
+    paired = sorted((r for r, c in counts.items() if c >= 2), reverse=True)
+    if len(paired) < 2:
+        return None
+    hi, lo = paired[0], paired[1]
+    singletons = [r for r, c in counts.items() if c == 1]
+    candidates: list[tuple[int, int]] = [(hi, lo), (lo, hi)]
+    for s in singletons:
+        candidates.append((hi, s))
+        candidates.append((lo, s))
+    return max(candidates)
+
+
+def double_paired_nut_boat_bet_pct(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> int | None:
+    """33 = nut boat w/ pair from board; 75 = nut boat pairing board singleton; else None."""
+    nut = nut_full_house_on_double_paired_board(board_cards)
+    if nut is None:
+        return None
+    hero = hero_full_house_trips_pair(hole_cards=hole_cards, board_cards=board_cards)
+    if hero is None or hero != nut:
+        return None
+    pair_rank = hero[1]
+    if Counter(_board_ranks(board_cards))[pair_rank] >= 2:
+        return 33
+    return 75
+
+
+def _board_trips_compare_key(
+    trip_rank: int, hole_kicker: int, board_ranks: list[int]
+) -> tuple[int, int, int]:
+    kickers = sorted(
+        [hole_kicker] + [r for r in board_ranks if r != trip_rank],
+        reverse=True,
+    )
+    k1 = kickers[0] if kickers else 0
+    k2 = kickers[1] if len(kickers) > 1 else 0
+    return (trip_rank, k1, k2)
+
+
+def hero_one_card_board_trips(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> tuple[int, int] | None:
+    """Trips from one hole card + board pair; not pocket set, boat+, or both-hole two pair."""
+    if len(hole_cards) != 2 or len(board_cards) < 3:
+        return None
+    if has_full_house_or_better(hole_cards=hole_cards, board_cards=board_cards):
+        return None
+    r0, r1 = card_rank(hole_cards[0]), card_rank(hole_cards[1])
+    if r0 is None or r1 is None or r0 == r1:
+        return None
+    board_r = _board_ranks(board_cards)
+    counts = Counter(board_r)
+    pair_ranks = {r for r, c in counts.items() if c >= 2}
+    if not pair_ranks:
+        return None
+    if r0 in pair_ranks and r1 in pair_ranks:
+        return None
+    if r0 in pair_ranks and r1 not in pair_ranks:
+        return (r0, r1)
+    if r1 in pair_ranks and r0 not in pair_ranks:
+        return (r1, r0)
+    return None
+
+
+def hero_trips_kicker_tier(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> int | None:
+    """1 = nut trips kicker on paired board; 2 = second nut; etc."""
+    info = hero_one_card_board_trips(
+        hole_cards=hole_cards, board_cards=board_cards
+    )
+    if info is None:
+        return None
+    trip_rank, hole_kicker = info
+    board_r = _board_ranks(board_cards)
+    hero_key = _board_trips_compare_key(trip_rank, hole_kicker, board_r)
+    keys = sorted(
+        {
+            _board_trips_compare_key(trip_rank, k, board_r)
+            for k in range(2, 15)
+            if k != trip_rank
+        },
+        reverse=True,
+    )
+    for i, key in enumerate(keys):
+        if key == hero_key:
+            return i + 1
+    return len(keys) + 1
+
+
+def hero_weak_one_card_board_trips(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> bool:
+    """Third-nut trips kicker or worse (one hole card + board pair)."""
+    tier = hero_trips_kicker_tier(
+        hole_cards=hole_cards, board_cards=board_cards
+    )
+    return tier is not None and tier >= 3
 
 
 def has_made_straight(*, hole_cards: list[str], board_cards: list[str]) -> bool:
@@ -72,16 +221,25 @@ def has_made_straight(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     return False
 
 
-def has_made_flush(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+def _hole_suits(hole_cards: list[str]) -> set[str]:
+    return {c.strip()[-1].lower() for c in hole_cards if len(c) >= 2}
+
+
+def hero_made_flush_suit(*, hole_cards: list[str], board_cards: list[str]) -> str | None:
+    """Suit of hero's made flush, or None."""
     cards = _all_cards(hole_cards, board_cards)
+    hole_suits = _hole_suits(hole_cards)
     by_suit: dict[str, list[int]] = {}
-    hole_suits = {c.strip()[-1].lower() for c in hole_cards if len(c) >= 2}
     for r, s in cards:
         by_suit.setdefault(s, []).append(r)
     for suit, rs in by_suit.items():
         if len(rs) >= 5 and suit in hole_suits:
-            return True
-    return False
+            return suit
+    return None
+
+
+def has_made_flush(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    return hero_made_flush_suit(hole_cards=hole_cards, board_cards=board_cards) is not None
 
 
 def hero_pair_rank(*, hole_cards: list[str], board_cards: list[str]) -> int | None:
@@ -206,15 +364,13 @@ def has_front_door_flush_draw(*, hole_cards: list[str], board_cards: list[str]) 
 
 
 def hero_flush_blocker_tier(*, hole_cards: list[str], board_cards: list[str]) -> str:
-    """'ace', 'king', or 'low' for a made flush; 'none' if no flush."""
-    if not has_made_flush(hole_cards=hole_cards, board_cards=board_cards):
+    """Ace/king/high tier from hole cards in the flush suit — not board-only kickers."""
+    flush_suit = hero_made_flush_suit(hole_cards=hole_cards, board_cards=board_cards)
+    if flush_suit is None:
         return "none"
-    suit = hero_suited_suit(hole_cards)
-    if suit is None:
-        return "low"
     hole_ranks: list[int] = []
     for c in hole_cards:
-        if len(c) >= 2 and c.strip()[-1].lower() == suit:
+        if len(c) >= 2 and c.strip()[-1].lower() == flush_suit:
             r = card_rank(c)
             if r is not None:
                 hole_ranks.append(r)
@@ -424,6 +580,46 @@ def speculative_combo_draw_outs(
     return straight_total + flush_o
 
 
+_RANK_FACES = ("2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A")
+_SUITS = ("s", "h", "d", "c")
+
+
+def _known_card_keys(cards: list[str]) -> set[str]:
+    keys: set[str] = set()
+    for c in cards:
+        s = c.strip().upper()
+        if len(s) < 2:
+            continue
+        face = "T" if s.startswith("10") else s[0]
+        suit = s[-1].lower()
+        keys.add(face + suit)
+    return keys
+
+
+def river_boat_outs(*, hole_cards: list[str], board_cards: list[str]) -> int:
+    """River cards that improve hero to a full house or better (turn decision, 1 to come)."""
+    if len(board_cards) != 4:
+        return 0
+    if has_full_house_or_better(hole_cards=hole_cards, board_cards=board_cards):
+        return 0
+    known = _known_card_keys(hole_cards + board_cards)
+    outs = 0
+    for face in _RANK_FACES:
+        for suit in _SUITS:
+            key = face + suit
+            if key in known:
+                continue
+            if face == "T":
+                river = f"10{suit}"
+            else:
+                river = f"{face.lower()}{suit}"
+            if has_full_house_or_better(
+                hole_cards=hole_cards, board_cards=board_cards + [river]
+            ):
+                outs += 1
+    return outs
+
+
 def flush_draw_hit_probability(*, cards_to_come: int, outs: int) -> float:
     """P(hit) with `outs` in a 47- or 46-card unseen deck (flop / turn)."""
     if outs <= 0 or cards_to_come <= 0:
@@ -438,6 +634,51 @@ def flush_draw_hit_probability(*, cards_to_come: int, outs: int) -> float:
             miss *= (deck - outs - i) / (deck - i)
         return 1.0 - miss
     return 0.0
+
+
+def hero_two_pair_both_hole_cards(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> bool:
+    """Two pair using both distinct hole cards (not a pocket pair, not board-only)."""
+    if len(hole_cards) != 2 or len(board_cards) < 3:
+        return False
+    r0, r1 = card_rank(hole_cards[0]), card_rank(hole_cards[1])
+    if r0 is None or r1 is None or r0 == r1:
+        return False
+    board = set(_board_ranks(board_cards))
+    return r0 in board and r1 in board
+
+
+def hero_top_two_pair(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    """Both hole cards pair the two highest distinct board ranks."""
+    if not hero_two_pair_both_hole_cards(
+        hole_cards=hole_cards, board_cards=board_cards
+    ):
+        return False
+    unique_board = sorted(set(_board_ranks(board_cards)), reverse=True)
+    if len(unique_board) < 2:
+        return False
+    top, second = unique_board[0], unique_board[1]
+    hole = {card_rank(hole_cards[0]), card_rank(hole_cards[1])}
+    return top in hole and second in hole
+
+
+def hero_top_bottom_two_pair(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> bool:
+    """Both hole cards pair highest and lowest distinct board ranks (e.g. A7 on AJ7)."""
+    if not hero_two_pair_both_hole_cards(
+        hole_cards=hole_cards, board_cards=board_cards
+    ):
+        return False
+    unique_board = sorted(set(_board_ranks(board_cards)), reverse=True)
+    if len(unique_board) < 2:
+        return False
+    high, low = unique_board[0], unique_board[-1]
+    if high == low:
+        return False
+    hole = {card_rank(hole_cards[0]), card_rank(hole_cards[1])}
+    return high in hole and low in hole
 
 
 def _dominant_suit(board_cards: list[str]) -> str | None:

@@ -17,6 +17,12 @@ _REVISION_JS = "(() => (window.__rkDom && window.__rkDom.revision) ?? null)()"
 class DomConfig:
     cdp_url: str = "http://127.0.0.1:9222"
     page_url_contains: str | None = "rebet"
+    top_up_enabled: bool = True
+    top_up_buy_in_chips: float = 100.0
+    top_up_rebuy_chips: float = 80.0
+    top_up_threshold: float = 0.9
+    top_up_auto_reseat_when_unseated: bool = False
+    min_players_at_table: int = 0
 
     @classmethod
     def load(cls, path: Path | None) -> DomConfig:
@@ -28,6 +34,14 @@ class DomConfig:
         return cls(
             cdp_url=str(data.get("cdp_url", cls.cdp_url)),
             page_url_contains=data.get("page_url_contains", cls.page_url_contains),
+            top_up_enabled=bool(data.get("top_up_enabled", True)),
+            top_up_buy_in_chips=float(data.get("top_up_buy_in_chips", 100.0)),
+            top_up_rebuy_chips=float(data.get("top_up_rebuy_chips", 80.0)),
+            top_up_threshold=float(data.get("top_up_threshold", 0.9)),
+            top_up_auto_reseat_when_unseated=bool(
+                data.get("top_up_auto_reseat_when_unseated", False)
+            ),
+            min_players_at_table=int(data.get("min_players_at_table", 0)),
         )
 
 

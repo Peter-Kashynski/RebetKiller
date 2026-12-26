@@ -117,6 +117,12 @@ def board_double_paired(board_cards: list[str]) -> bool:
     return sum(1 for c in counts.values() if c >= 2) >= 2
 
 
+def board_has_paired_rank(board_cards: list[str]) -> bool:
+    """True when at least one rank appears twice on the board."""
+    counts = Counter(_board_ranks(board_cards))
+    return any(c >= 2 for c in counts.values())
+
+
 def _board_ranks_by_suit(board_cards: list[str]) -> dict[str, set[int]]:
     out: dict[str, set[int]] = {}
     for c in board_cards:

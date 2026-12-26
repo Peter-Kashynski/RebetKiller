@@ -111,6 +111,16 @@ class HandTracker:
         if hero_street_bet is not None and hero_street_bet > self.hand_pnl_street_peak:
             self.hand_pnl_street_peak = hero_street_bet
 
+    def note_top_up(self, stack_before: float, stack_after: float) -> float:
+        """Exclude rebuy chips from hand P&L (not a win or loss)."""
+        added = max(0.0, float(stack_after) - float(stack_before))
+        if added < 0.01:
+            return 0.0
+        self.hand_pnl_buy_in_chips += added
+        if self.hand_pnl_stack_last is not None:
+            self.hand_pnl_stack_last = float(stack_after)
+        return added
+
     def _track_hero_hand_pnl_stack(self, raw: HandSnapshot) -> None:
         if not self._hand_open:
             return
@@ -359,6 +369,9 @@ class HandTracker:
             preflop_raiser_anchor=self.preflop_raiser_anchor,
             premium_top_set_flop_line=self.premium_top_set_flop_line,
             hero_bb_limped_pot=self.hero_bb_limped_pot,
+            showdown_payout_visible=raw.showdown_payout_visible,
+            showdown_winner_anchor=raw.showdown_winner_anchor,
+            showdown_pot_award=raw.showdown_pot_award,
             confidence=dict(raw.confidence),
         )
         if street == "preflop":

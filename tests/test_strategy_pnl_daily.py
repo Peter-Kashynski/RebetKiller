@@ -5,7 +5,7 @@ from pathlib import Path
 from src.stats.strategy_pnl import LEGACY_HAND_PNL_DAY, aggregate_strategy_pnl
 
 
-def test_daily_buckets_by_utc_date():
+def test_daily_buckets_by_report_timezone():
     lines = [
         {
             "event": "session_start",
@@ -54,6 +54,34 @@ def test_daily_buckets_by_utc_date():
     payload = report.to_dict()
     assert payload["daily"][0]["date"] == "2025-12-24"
     assert payload["daily"][0]["profit_usd"] == 2.0
+
+
+def test_utc_after_midnight_buckets_previous_us_evening():
+    """2026-12-26T00:05Z is still Dec 25 evening in America/New_York."""
+    lines = [
+        {
+            "event": "session_start",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2026-12-25T20:00:00+00:00",
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2026-12-26T00:05:00+00:00",
+            "profit_chips": 1.0,
+            "profit_bb": 2.0,
+            "bb_size": 0.5,
+        },
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        for row in lines:
+            f.write(json.dumps(row) + "\n")
+        path = Path(f.name)
+
+    daily = aggregate_strategy_pnl(path).sorted_daily()
+    assert len(daily) == 1
+    assert daily[0].date.endswith("12-25")
+    assert daily[0].hands == 1
 
 
 def test_same_month_day_different_year_merges_for_display():

@@ -1,8 +1,16 @@
-Restart bots (stop old python + clear terminal + start):
+Restart bots (stop old python + clear terminal + start) — run IN the Chrome/Brave/Private terminal tab:
 
-  .\tools\rc.ps1          Chrome tab
-  .\tools\rb.ps1          Brave tab
-  .\tools\rp.ps1          BravePrivate tab
-  .\tools\ra.ps1          Dashboard: runs rc/rb/rp in those 3 tabs
+  .\tools\rc.ps1          Chrome
+  .\tools\rb.ps1          Brave
+  .\tools\rp.ps1          Brave Private
+
+One-click: Ctrl+Shift+P → "Tasks: Run Task" → Restart bot: Chrome (or Brave / Brave Private)
+  Pin that task or bind a key in Keyboard Shortcuts if you want a hotkey.
 
 Dashboard test screenshot (next win, any bb): .\tools\arm_next_win_screenshot.ps1
+
+After sleep / lock screen (timed out, not on table):
+  1. Wake PC — open each debug browser (Chrome :9222, Brave :9223, Private :9224).
+  2. In each tab: open the table / lobby if ReBet kicked you; leave the table visible.
+  3. Restart bots: .\tools\rc.ps1 , .\tools\rb.ps1 , .\tools\rp.ps1
+  If a browser was closed: .\tools\launch_chrome_cdp.ps1 (or launch_brave*_cdp.ps1), log in, open table, then restart bot.

@@ -289,6 +289,308 @@ def _button_label(action: Action) -> str | None:
     return None
 
 
+def click_tcm_button(
+    reader: RebetDomReader,
+    label: str,
+    *,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Click a top-level ReBet control located by button[data-tcm-string]."""
+    if dry_run:
+        return DomClickResult(ok=True, label=label, reason="dry_run")
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        raw = session.evaluate(f"({_CLICK_JS})({label!r})")
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("label")) if raw.get("label") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    return DomClickResult(ok=False, reason="bad_cdp_response")
+
+
+def click_leave_seat(
+    reader: RebetDomReader,
+    *,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Leave seat after fold (data-tcm-string LEAVE_SEAT)."""
+    return click_tcm_button(reader, "LEAVE_SEAT", dry_run=dry_run)
+
+
+_LEAVE_SEAT_VISIBLE_JS = r"""
+(() => {
+  const btn = document.querySelector('button[data-tcm-string="LEAVE_SEAT"]');
+  if (!btn) return false;
+  const rect = btn.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+})()
+"""
+
+
+_TAKE_SEAT_VISIBLE_JS = r"""
+(() => {
+  for (const btn of document.querySelectorAll("button")) {
+    const label = (btn.textContent || "").replace(/\s+/g, " ").trim().toUpperCase();
+    if (!label.includes("TAKE THE SEAT")) continue;
+    const rect = btn.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+    return true;
+  }
+  return false;
+})()
+"""
+
+
+def leave_seat_visible(reader: RebetDomReader) -> bool:
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        return bool(session.evaluate(_LEAVE_SEAT_VISIBLE_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def take_seat_visible(reader: RebetDomReader) -> bool:
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        return bool(session.evaluate(_TAKE_SEAT_VISIBLE_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_INTENDED_STACK_MAX_BUY_IN_JS = r"""
+(() => {
+  const intended = document.querySelector('[data-tcm-string="INTENDED_STACK"]');
+  if (!intended) return null;
+  const form = intended.closest("form");
+  const scope = form || document;
+  const range = scope.querySelector('input[type="range"]');
+  if (range) {
+    const raw =
+      range.getAttribute("aria-valuemax") || range.getAttribute("max") || range.max;
+    const max = parseFloat(raw);
+    if (Number.isFinite(max) && max > 0) return max;
+  }
+  for (const p of scope.querySelectorAll("p")) {
+    const m = (p.textContent || "").match(/max:\s*([\d.]+)/i);
+    if (m) {
+      const v = parseFloat(m[1]);
+      if (Number.isFinite(v) && v > 0) return v;
+    }
+  }
+  return null;
+})()
+"""
+
+
+def read_intended_stack_max_buy_in(reader: RebetDomReader) -> float | None:
+    """Max buy-in from Intended Stack seat dialog (slider max), when visible."""
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        raw = session.evaluate(_INTENDED_STACK_MAX_BUY_IN_JS)
+    except Exception:  # noqa: BLE001
+        return None
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+_SET_INTENDED_STACK_MAX_JS = r"""
+((fallbackMax) => {
+  const intended = document.querySelector('[data-tcm-string="INTENDED_STACK"]');
+  if (!intended) return { ok: false, reason: "no_intended_stack" };
+  const form = intended.closest("form");
+  const scope = form || document;
+  const range = scope.querySelector('input[type="range"]');
+  let max = null;
+  if (range) {
+    const raw =
+      range.getAttribute("aria-valuemax") || range.getAttribute("max") || range.max;
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed > 0) max = parsed;
+  }
+  if (max == null) {
+    for (const p of scope.querySelectorAll("p")) {
+      const m = (p.textContent || "").match(/max:\s*([\d.]+)/i);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (Number.isFinite(v) && v > 0) {
+          max = v;
+          break;
+        }
+      }
+    }
+  }
+  if (max == null && fallbackMax != null) {
+    const fb = parseFloat(fallbackMax);
+    if (Number.isFinite(fb) && fb > 0) max = fb;
+  }
+  if (max == null) return { ok: false, reason: "no_max" };
+
+  const setInput = (el, value) => {
+    if (!el) return;
+    const str = String(value);
+    const proto = window.HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && desc.set) desc.set.call(el, str);
+    else el.value = str;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
+  for (const el of scope.querySelectorAll("input")) {
+    const t = (el.getAttribute("type") || "text").toLowerCase();
+    if (t === "range") continue;
+    if (t === "checkbox" || t === "hidden") continue;
+    if (!el.classList.contains("MuiInputBase-input") && t !== "text") continue;
+    setInput(el, max);
+  }
+  if (range) {
+    setInput(range, max);
+    range.setAttribute("aria-valuenow", String(max));
+  }
+  return { ok: true, label: String(max), reason: "set_intended_stack_max" };
+})
+"""
+
+
+def set_intended_stack_to_max(
+    reader: RebetDomReader,
+    *,
+    fallback_max: float | None = None,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Set Intended Stack slider/text to table max before TAKE THE SEAT."""
+    if dry_run:
+        label = str(int(fallback_max)) if fallback_max else "max"
+        return DomClickResult(ok=True, label=label, reason="dry_run")
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        raw = session.evaluate(f"({_SET_INTENDED_STACK_MAX_JS})({fallback_max!r})")
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("label")) if raw.get("label") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    return DomClickResult(ok=False, reason="bad_cdp_response")
+
+
+_CLICK_EMPTY_SEAT_JS = r"""
+((preferAnchor) => {
+  const isOpen = (seatEl) => {
+    if (!seatEl) return false;
+    const p = seatEl.querySelector('p[data-tcm-color*="global.light"]');
+    const label = (p && p.textContent || "").trim().toLowerCase();
+    return label === "invite" || label === "sit";
+  };
+  const tryAnchor = (n) => {
+    const key = String(n);
+    const seatEl =
+      document.querySelector(
+        '[data-request-seat-anchor="' + key + '"][data-seat-chip-target="' + key + '"]'
+      ) || document.querySelector('[data-request-seat-anchor="' + key + '"]');
+    if (!isOpen(seatEl)) return false;
+    seatEl.click();
+    return true;
+  };
+  if (preferAnchor != null && tryAnchor(preferAnchor)) {
+    return { ok: true, anchor: String(preferAnchor), reason: "click_empty_seat" };
+  }
+  for (let n = 1; n <= 8; n++) {
+    if (tryAnchor(n)) return { ok: true, anchor: String(n), reason: "click_empty_seat" };
+  }
+  return { ok: false, reason: "no_empty_seat" };
+})
+"""
+
+
+_CLICK_TAKE_SEAT_JS = r"""
+(() => {
+  for (const btn of document.querySelectorAll("button")) {
+    const label = (btn.textContent || "").replace(/\s+/g, " ").trim().toUpperCase();
+    if (label.includes("TAKE THE SEAT")) {
+      const rect = btn.getBoundingClientRect();
+      if (!rect.width || !rect.height) {
+        return { ok: false, reason: "not_visible" };
+      }
+      if (btn.disabled || btn.getAttribute("aria-disabled") === "true") {
+        return { ok: false, reason: "disabled" };
+      }
+      btn.click();
+      return { ok: true, label: "TAKE THE SEAT", reason: "take_seat" };
+    }
+  }
+  return { ok: false, reason: "missing_take_seat" };
+})()
+"""
+
+
+def click_take_seat(
+    reader: RebetDomReader,
+    *,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Confirm seat after clicking vacant SIT / Invite chip."""
+    if dry_run:
+        return DomClickResult(ok=True, label="TAKE THE SEAT", reason="dry_run")
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        raw = session.evaluate(_CLICK_TAKE_SEAT_JS)
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("label")) if raw.get("label") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    return DomClickResult(ok=False, reason="bad_cdp_response")
+
+
+def click_empty_seat(
+    reader: RebetDomReader,
+    *,
+    prefer_anchor: int | str | None = None,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Click a vacant seat chip labeled Invite or SIT."""
+    if dry_run:
+        return DomClickResult(
+            ok=True,
+            label=str(prefer_anchor) if prefer_anchor is not None else "any",
+            reason="dry_run",
+        )
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        pref = (
+            int(prefer_anchor)
+            if prefer_anchor is not None and str(prefer_anchor).isdigit()
+            else None
+        )
+        pref_js = "null" if pref is None else str(pref)
+        raw = session.evaluate(f"({_CLICK_EMPTY_SEAT_JS})({pref_js})")
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("anchor")) if raw.get("anchor") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    return DomClickResult(ok=False, reason="bad_cdp_response")
+
+
 def execute_dom_action(
     reader: RebetDomReader,
     action: Action,

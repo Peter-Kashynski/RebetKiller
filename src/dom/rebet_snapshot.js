@@ -19,14 +19,33 @@
   const isSeatVacant = (seatEl) => {
     if (!seatEl) return true;
     const inviteP = seatEl.querySelector('p[data-tcm-color*="global.light"]');
-    if (inviteP && /^\s*invite\s*$/i.test((inviteP.textContent || "").trim())) {
+    if (inviteP && /^\s*(invite|sit)\s*$/i.test((inviteP.textContent || "").trim())) {
       return true;
+    }
+    return false;
+  };
+
+  const isSeatSittingOut = (seatEl) => {
+    if (!seatEl) return false;
+    const badge = seatEl.querySelector(
+      '[data-testid="desktop-hand-status-badge"]'
+    );
+    if (badge) {
+      const t = (badge.textContent || "").replace(/\s+/g, " ").trim();
+      if (/^(?:away|waiting|offline)$/i.test(t)) return true;
+    }
+    for (const p of seatEl.querySelectorAll(
+      'p[data-tcm-color], p[data-tcm-string], span[data-tcm-color]'
+    )) {
+      const t = (p.textContent || "").replace(/\s+/g, " ").trim();
+      if (/^(?:away|waiting|offline)$/i.test(t)) return true;
     }
     return false;
   };
 
   const isSeatAway = (seatEl) => {
     if (!seatEl) return false;
+    if (isSeatSittingOut(seatEl)) return true;
     const badge = seatEl.querySelector(
       '[data-testid="desktop-hand-status-badge"]'
     );
@@ -82,6 +101,53 @@
     const withCents = candidates.filter((c) => c.cents);
     const pool = withCents.length ? withCents : candidates;
     return pool.reduce((best, c) => (c.n > best ? c.n : best), pool[0].n);
+  };
+
+  /** Hand-over win: yellow pot under winner (mini pot widget or global.light amount). */
+  const readSeatShowdownPotAward = (seatEl) => {
+    if (!seatEl || isSeatVacant(seatEl)) return null;
+    const stack = readSeatStack(seatEl);
+    if (stack == null) return null;
+
+    const awardFromPotRoot = (root) => {
+      if (!root) return null;
+      const chip = root.querySelector("[data-pot-chip-target]");
+      const p =
+        root.querySelector('p[data-tcm-color*="global.light"]') ||
+        (chip && chip.parentElement
+          ? chip.parentElement.querySelector('p[data-tcm-color*="global.light"]')
+          : null) ||
+        (chip && chip.nextElementSibling && chip.nextElementSibling.matches("p")
+          ? chip.nextElementSibling
+          : null);
+      if (!p || !isStackLabelNode(p)) return null;
+      const n = parseNumFromNode(p);
+      if (n == null || n <= 0) return null;
+      return n;
+    };
+
+    for (const potRoot of seatEl.querySelectorAll('[data-pot-target="true"]')) {
+      const n = awardFromPotRoot(potRoot);
+      if (n != null && Math.abs(n - stack) >= 0.02) return n;
+    }
+
+    for (const el of seatEl.querySelectorAll(
+      'p[data-tcm-color*="global.light"], span[data-tcm-color*="global.light"]'
+    )) {
+      if (el.closest("button")) continue;
+      if (el.closest('[data-hole-card]')) continue;
+      if (el.closest('[data-testid="desktop-hand-status-badge"]')) continue;
+      const c = el.getAttribute("data-tcm-color") || "";
+      if (c.includes("fill.overlay")) continue;
+      const text = (el.textContent || "").trim();
+      if (/^(?:invite|sit)$/i.test(text)) continue;
+      if (!isStackLabelNode(el)) continue;
+      const n = parseNumFromNode(el);
+      if (n == null || n <= 0) continue;
+      if (Math.abs(n - stack) < 0.02) continue;
+      return n;
+    }
+    return null;
   };
 
   const readSeatDisplayName = (seatEl) => {
@@ -246,15 +312,12 @@
   for (const slot of slots) {
     if (!slotVisible(slot)) continue;
     let card = null;
+    // Community cards: only face-up frontFace — ReBet often leaves the river face-down
+    // at showdown (SHOW / SHOW BOTH) while a hidden frontFace img may still be in DOM.
     for (const img of slot.querySelectorAll('img[src*="frontFace"]')) {
+      if (!slotVisible(img)) continue;
       card = cardFromImg(img);
       if (card) break;
-    }
-    if (!card) {
-      for (const img of slot.querySelectorAll("img")) {
-        card = cardFromImg(img);
-        if (card) break;
-      }
     }
     if (card) boardCards.push(card);
   }
@@ -300,8 +363,7 @@
         if (/\(you\)/i.test(label)) return seat;
       }
     }
-    const avatar = document.querySelector('[data-testid="user-avatar"]');
-    return avatar ? avatar.closest("[data-request-seat-anchor]") : null;
+    return null;
   };
 
   const seatRoot = findHeroSeatRoot();
@@ -550,21 +612,31 @@
 
   const seats = {};
   let actingSeatAnchor = null;
+  let showdownWinnerAnchor = null;
+  let showdownPotAward = null;
   for (const anchor of SEAT_ANCHORS) {
     const seatEl = document.querySelector(
       `[data-request-seat-anchor="${anchor}"]`
     );
     const vacant = isSeatVacant(seatEl);
-    const away = !vacant && isSeatAway(seatEl);
+    const sittingOut = !vacant && isSeatSittingOut(seatEl);
+    const away = sittingOut || (!vacant && isSeatAway(seatEl));
     const stack = vacant || away ? null : readSeatStack(seatEl);
     const occupied = stack != null && !away;
     const acting = occupied && isSeatActing(seatEl);
     if (acting && actingSeatAnchor == null) actingSeatAnchor = anchor;
+    const potAward =
+      occupied && !vacant ? readSeatShowdownPotAward(seatEl) : null;
+    if (potAward != null) {
+      showdownWinnerAnchor = anchor;
+      showdownPotAward = potAward;
+    }
     seats[anchor] = {
       anchor,
       occupied,
       away,
       stack: occupied ? stack : null,
+      pot_award: potAward,
       street_bet:
         seatStreetBets[anchor] != null ? seatStreetBets[anchor] : null,
       folded: !!seatFolded[anchor],
@@ -668,5 +740,8 @@
     occupied_seat_anchors: occupiedSeatAnchors,
     occupied_seat_count: occupiedSeatAnchors.length,
     acting_seat_anchor: actingSeatAnchor,
+    showdown_payout_visible: showdownPotAward != null,
+    showdown_winner_anchor: showdownWinnerAnchor,
+    showdown_pot_award: showdownPotAward,
   };
 })();

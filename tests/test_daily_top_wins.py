@@ -8,7 +8,22 @@ from src.stats.strategy_pnl import (
 )
 
 
-def test_daily_big_hands_over_50bb():
+def test_daily_big_hands_over_20bb_wins_only(tmp_path, monkeypatch):
+    import src.stats.strategy_pnl as spnl
+
+    monkeypatch.setattr(spnl, "ROOT", tmp_path)
+    png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+        b"\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01"
+        b"\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    for hn in (2, 3, 4):
+        rel = f"runs/hand_shots/test/hand_{hn}.png"
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(png)
+
     lines = [
         {"event": "session_start", "strategy": "pairs_Axs_54s+", "ts": "2026-12-25T10:00:00+00:00"},
         {
@@ -28,6 +43,7 @@ def test_daily_big_hands_over_50bb():
             "profit_bb": 45.0,
             "bb_size": 0.5,
             "hand_number": 2,
+            "win_screenshot": "runs/hand_shots/test/hand_2.png",
         },
         {
             "event": "hand_pnl",
@@ -38,6 +54,7 @@ def test_daily_big_hands_over_50bb():
             "bb_size": 0.5,
             "hand_number": 3,
             "hand_max_pot": 80.0,
+            "win_screenshot": "runs/hand_shots/test/hand_3.png",
         },
         {
             "event": "hand_end",
@@ -52,6 +69,7 @@ def test_daily_big_hands_over_50bb():
             "profit_bb": 55.5,
             "bb_size": 0.5,
             "hand_number": 4,
+            "win_screenshot": "runs/hand_shots/test/hand_4.png",
         },
     ]
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
@@ -63,21 +81,22 @@ def test_daily_big_hands_over_50bb():
     tops = report.daily_top_wins()
     assert "2026-12-25" in tops
     wins = tops["2026-12-25"]
-    assert len(wins) == 2
+    assert len(wins) == 3
     assert wins[0]["profit_bb"] == 60.0
     assert wins[1]["profit_bb"] == 55.5
-    assert DAILY_BIG_HAND_MIN_BB == 50.0
+    assert wins[2]["profit_bb"] == 45.0
+    assert DAILY_BIG_HAND_MIN_BB == 20.0
 
 
-def test_test_capture_shown_below_big_hand_threshold():
+def test_dashboard_test_flag_ignored_without_big_win():
     lines = [
         {"event": "session_start", "strategy": "pairs_Axs_54s+", "ts": "2026-12-25T10:00:00+00:00"},
         {
             "event": "hand_pnl",
             "strategy": "pairs_Axs_54s+",
             "ts": "2026-12-25T10:01:00+00:00",
-            "profit_chips": 2.0,
-            "profit_bb": 4.0,
+            "profit_chips": 0.0,
+            "profit_bb": 0.0,
             "bb_size": 0.5,
             "hand_number": 9,
             "dashboard_screenshot": True,
@@ -90,10 +109,7 @@ def test_test_capture_shown_below_big_hand_threshold():
         path = Path(f.name)
 
     report = aggregate_strategy_pnl_paths([path])
-    wins = report.daily_top_wins()["2026-12-25"]
-    assert len(wins) == 1
-    assert wins[0]["profit_bb"] == 4.0
-    assert wins[0]["is_test_capture"] is True
+    assert report.daily_top_wins() == {}
 
 
 def test_daily_top_wins_embeds_screenshot_data_url(tmp_path, monkeypatch):

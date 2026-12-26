@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 from src.stats.profit_canvas import (
     default_profit_canvas_path,
     update_canvas_embed,
+    write_dashboard_json,
 )
 from src.stats.strategy_pnl import (
     aggregate_strategy_pnl_paths,
@@ -127,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8"
         )
         print(f"Wrote {args.json_out.resolve()}")
+
+    write_dashboard_json(report, write_sidecar=True)
 
     if args.update_canvas:
         update_canvas(args.canvas, report, quiet=not args.verbose)

@@ -97,6 +97,12 @@ def snapshot_from_dom(dom: dict[str, Any] | None) -> HandSnapshot:
     if acting_seat is not None:
         acting_seat = str(acting_seat)
 
+    showdown_payout = bool(dom.get("showdown_payout_visible"))
+    showdown_winner = dom.get("showdown_winner_anchor")
+    if showdown_winner is not None:
+        showdown_winner = str(showdown_winner)
+    showdown_pot_award = _float(dom.get("showdown_pot_award"))
+
     return HandSnapshot(
         street=street,
         board_card_count=board,
@@ -122,6 +128,9 @@ def snapshot_from_dom(dom: dict[str, Any] | None) -> HandSnapshot:
         seats=seats,
         occupied_seat_count=occupied_count,
         acting_seat_anchor=acting_seat,
+        showdown_payout_visible=showdown_payout,
+        showdown_winner_anchor=showdown_winner,
+        showdown_pot_award=showdown_pot_award,
         confidence=conf,
     )
 
@@ -192,6 +201,7 @@ def _parse_seats(raw: Any) -> dict[str, SeatSnapshot]:
             anchor=key,
             occupied=occupied,
             stack=stack,
+            pot_award=_float(item.get("pot_award")),
             street_bet=_float(item.get("street_bet")),
             folded=bool(item.get("folded")),
             checked=bool(item.get("checked")),

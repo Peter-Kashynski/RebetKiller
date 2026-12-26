@@ -21,6 +21,8 @@ def hand_pnl_console_visible(
     bb = bb_size if bb_size > 0.01 else 0.5
     profit_bb = profit_chips / bb
     invest_bb = hero_invested_chips / bb
+    if abs(profit_bb) < 0.05:
+        return False
     if saw_flop:
         return True
     if profit_bb > 0.05:
