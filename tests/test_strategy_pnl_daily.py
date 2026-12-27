@@ -166,3 +166,61 @@ def test_daily_cumulative_bb_resets_each_day():
     payload = {row["date"]: row for row in report.to_dict()["daily"]}
     assert payload["2026-12-26"]["cumulative_bb"] == [2.0, 1.0]
     assert payload["2026-12-27"]["cumulative_bb"] == [3.0]
+
+
+def test_day_restart_drops_earlier_today_hands_and_screenshots(tmp_path, monkeypatch):
+    import src.stats.strategy_pnl as spnl
+
+    monkeypatch.setattr(spnl, "ROOT", tmp_path)
+    png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+        b"\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01"
+        b"\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    shot = tmp_path / "runs/hand_shots/test/old.png"
+    shot.parent.mkdir(parents=True, exist_ok=True)
+    shot.write_bytes(png)
+    log = tmp_path / "team_bobbymack.jsonl"
+    lines = [
+        {"event": "session_start", "strategy": "team_bobbymack"},
+        {
+            "event": "hand_pnl",
+            "strategy": "team_bobbymack",
+            "ts": "2026-12-26T20:00:00+00:00",
+            "profit_chips": 1.0,
+            "profit_bb": 2.0,
+            "bb_size": 0.5,
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "team_bobbymack",
+            "ts": "2026-12-27T20:00:00+00:00",
+            "profit_chips": 12.0,
+            "profit_bb": 24.0,
+            "bb_size": 0.5,
+            "win_screenshot": "runs/hand_shots/test/old.png",
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "team_bobbymack",
+            "ts": "2026-12-27T22:45:00+00:00",
+            "profit_chips": -0.5,
+            "profit_bb": -1.0,
+            "bb_size": 0.5,
+        },
+    ]
+    log.write_text("".join(json.dumps(row) + "\n" for row in lines), encoding="utf-8")
+    spnl.write_day_restart(
+        runs_dir=tmp_path,
+        started_at=spnl.datetime.fromisoformat("2026-12-27T22:40:00+00:00"),
+    )
+
+    report = spnl.aggregate_strategy_pnl(log)
+    daily = {row.date: row for row in report.sorted_daily()}
+    assert daily["2026-12-26"].hands == 1
+    assert daily["2026-12-26"].profit_bb == 2.0
+    assert daily["2026-12-27"].hands == 1
+    assert daily["2026-12-27"].profit_bb == -1.0
+    assert report.daily_top_wins() == {}
+    assert report.strategies["team_bobbymack"].hands == 2

@@ -34,6 +34,7 @@ TABLE_BUY_IN_CHIPS = 100.0
 TABLE_REBUY_CHIPS = 80.0
 # Play-money table posted BB 2; real-money sessions use smaller blinds.
 FAKE_MONEY_BB_SIZE = 2.0
+DAY_RESTART_NAME = "pnl_day_restart.json"
 
 from src.strategy.strategy_names import (
     is_pairs_axs_54s_plus,
@@ -220,21 +221,31 @@ def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
                 continue
 
 
+def _parse_record_ts(rec: dict[str, Any]) -> datetime | None:
+    ts = rec.get("ts")
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def _day_key_from_record(rec: dict[str, Any]) -> str:
     ts = rec.get("ts")
     if not ts or not isinstance(ts, str):
         return LEGACY_HAND_PNL_DAY
     today = datetime.now(PNL_DAILY_TIMEZONE).date()
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+    dt = _parse_record_ts(rec)
+    if dt is not None:
         day = dt.astimezone(PNL_DAILY_TIMEZONE).date()
-    except ValueError:
-        if len(ts) >= 10 and ts[4] == "-" and ts[7] == "-":
-            day = datetime.fromisoformat(ts[:10]).date()
-        else:
-            return LEGACY_HAND_PNL_DAY
+    elif len(ts) >= 10 and ts[4] == "-" and ts[7] == "-":
+        day = datetime.fromisoformat(ts[:10]).date()
+    else:
+        return LEGACY_HAND_PNL_DAY
     # Mis-set clocks can log hand_pnl in the future; bucket with today (report TZ).
     if day > today:
         return today.isoformat()
@@ -320,6 +331,78 @@ def _skip_fake_money_hand(rec: dict[str, Any]) -> bool:
     return abs(bb - FAKE_MONEY_BB_SIZE) < 0.01
 
 
+def load_day_restart(runs_dir: Path) -> tuple[str, datetime] | None:
+    """Return (Eastern day, UTC start) when today's dashboard was restarted."""
+    path = runs_dir / DAY_RESTART_NAME
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    day = str(data.get("day") or "")
+    started = _parse_record_ts({"ts": data.get("started_at")})
+    if len(day) < 10 or started is None:
+        return None
+    return day, started
+
+
+def write_day_restart(
+    *,
+    runs_dir: Path,
+    started_at: datetime | None = None,
+) -> Path:
+    """Ignore this Eastern day's earlier hands and screenshots from now on."""
+    started = started_at or datetime.now(timezone.utc)
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    day = started.astimezone(PNL_DAILY_TIMEZONE).date().isoformat()
+    path = runs_dir / DAY_RESTART_NAME
+    path.write_text(
+        json.dumps(
+            {
+                "day": day,
+                "started_at": started.isoformat(),
+                "note": "Dashboard today restarted; earlier hands and screenshots ignored.",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _restart_dir_for_paths(paths: list[Path]) -> Path | None:
+    dirs: list[Path] = []
+    for path in paths:
+        parent = path.parent
+        if parent.is_dir():
+            dirs.append(parent)
+    for folder in dirs:
+        if (folder / DAY_RESTART_NAME).is_file():
+            return folder
+    return dirs[0] if dirs else None
+
+
+def _skip_day_restart_hand(
+    rec: dict[str, Any],
+    restart: tuple[str, datetime] | None,
+) -> bool:
+    """Drop hands from the restarted day that finished before the cutoff."""
+    if restart is None:
+        return False
+    day, started = restart
+    if _day_key_from_record(rec) != day:
+        return False
+    ts = _parse_record_ts(rec)
+    if ts is None:
+        return True
+    return ts < started
+
+
 def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
     """Drop obvious table buy-ins from older logs that lack pot/invest metadata."""
     from src.stats.hand_pnl_console import hand_pnl_skip_top_up_artifact
@@ -395,6 +478,7 @@ def _apply_hand_pnl_record(
     *,
     found_default: str | None,
     default_strategy: str | None,
+    day_restart: tuple[str, datetime] | None = None,
 ) -> str | None:
     if rec.get("event") == "session_start" and rec.get("strategy"):
         found_default = normalize_strategy_for_stats(str(rec["strategy"]))
@@ -409,6 +493,8 @@ def _apply_hand_pnl_record(
     if rec.get("event") != "hand_pnl":
         return found_default
     if _skip_fake_money_hand(rec):
+        return found_default
+    if _skip_day_restart_hand(rec, day_restart):
         return found_default
 
     report.hand_pnl_rows += 1
@@ -483,6 +569,8 @@ def aggregate_strategy_pnl_paths(
         chip_usd_per_chip=chip_usd_per_chip,
     )
     resolved: list[str] = []
+    restart_dir = _restart_dir_for_paths(paths)
+    day_restart = load_day_restart(restart_dir) if restart_dir is not None else None
 
     for path in paths:
         if not path.is_file():
@@ -497,6 +585,7 @@ def aggregate_strategy_pnl_paths(
                 rec,
                 found_default=found_default,
                 default_strategy=default_strategy,
+                day_restart=day_restart,
             )
 
     report.source_paths = resolved
