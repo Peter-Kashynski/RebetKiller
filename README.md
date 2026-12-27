@@ -52,7 +52,16 @@ python -m src.main --dom-first --fps 2 --execute --dom-config config\dom\rebet_b
 python -m src.main --dom-first --fps 2 --execute --dom-config config\dom\rebet_brave_private.json --cdp-url http://127.0.0.1:9224 --log runs\dom_watch_brave_private.jsonl
 ```
 
-Profit stats merge every `runs/dom_watch*.jsonl` file (Brave, Brave private, Chrome) when you run `python tools/strategy_profitability.py --update-canvas`.
+**Vivaldi (port 9225)** and **Edge (port 9226)** — dedicated CDP profiles, parallel with the other browsers:
+
+```powershell
+.\tools\launch_vivaldi_cdp.ps1
+.\tools\launch_edge_cdp.ps1
+.\tools\rv.ps1
+.\tools\re.ps1
+```
+
+Profit stats merge every `runs/dom_watch*.jsonl` file (Chrome, Brave, Brave private, Vivaldi, Edge) when you run `python tools/strategy_profitability.py --update-canvas`.
 
 With `--log`, events are written to the file only (terminal stays quiet). Add `--print-events` if you want JSON on stdout too.
 

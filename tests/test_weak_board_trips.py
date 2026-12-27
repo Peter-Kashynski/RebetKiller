@@ -36,6 +36,32 @@ def test_nut_trips_a9_not_weak_line():
     )
 
 
+def test_strong_trips_ac6_turn_raises_vs_75pct_limped():
+    """Suited A6 — trips with ace kicker; must not spec_no_draw_fold."""
+    board = ["3c", "6s", "2d", "6d"]
+    snap = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=16.0,
+        hero_to_act=True,
+        to_call=12.0,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        hero_hole_cards=["Ac", "6c"],
+        board_cards=board,
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=70.0, street_bet=12.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=70.0, is_hero=True),
+        },
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.RAISE
+    assert act.raise_pot_percent == 50
+    assert act.reason == "strong_trips_raise_vs_bet"
+
+
 def _bb_limp_snap(**kwargs) -> HandSnapshot:
     base = dict(
         hero_to_act=True,

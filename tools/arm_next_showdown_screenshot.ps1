@@ -14,4 +14,4 @@ if n:
 p = arm_capture_next_showdown()
 print('Armed:', p)
 "@
-Write-Host "Note: armed showdown test no longer adds dashboard tiles — gallery is won pots over 20bb only."
+Write-Host "Restart rc/rb if the bot was already running. Next river showdown -> today's tab (test pill)."

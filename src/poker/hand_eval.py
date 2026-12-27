@@ -32,6 +32,19 @@ def has_set_on_board(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     return pr in _board_ranks(board_cards)
 
 
+def hero_pocket_overpair(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    """Pocket pair above all board ranks and not a set."""
+    pr = pocket_pair_rank(hole_cards)
+    if pr is None:
+        return False
+    board = _board_ranks(board_cards)
+    if not board:
+        return False
+    if pr in board:
+        return False
+    return pr > max(board)
+
+
 def _board_ranks(board_cards: list[str]) -> list[int]:
     return [r for c in board_cards if (r := card_rank(c)) is not None]
 
@@ -44,6 +57,105 @@ def _all_cards(hole_cards: list[str], board_cards: list[str]) -> list[tuple[int,
             continue
         out.append((r, c.strip()[-1].lower()))
     return out
+
+
+def board_trips_rank(board_cards: list[str]) -> int | None:
+    """Rank that appears three or more times on the board, else None."""
+    counts = Counter(_board_ranks(board_cards))
+    trips = [r for r, c in counts.items() if c >= 3]
+    if not trips:
+        return None
+    return max(trips)
+
+
+def board_quads_chop_river(board_cards: list[str]) -> bool:
+    """River board is quads plus the highest possible kicker, so every hand chops."""
+    if len(board_cards) < 5:
+        return False
+    ranks = _board_ranks(board_cards)
+    counts = Counter(ranks)
+    quads = [r for r, c in counts.items() if c >= 4]
+    if not quads:
+        return False
+    quad_rank = max(quads)
+    kickers = [r for r in ranks if r != quad_rank]
+    if not kickers:
+        return False
+    best_kicker = 13 if quad_rank == 14 else 14
+    return max(kickers) >= best_kicker
+
+
+def trips_board_side_ranks(board_cards: list[str]) -> list[int]:
+    """Non-trips board ranks, highest first."""
+    trips = board_trips_rank(board_cards)
+    if trips is None:
+        return []
+    sides = sorted({r for r in _board_ranks(board_cards) if r != trips}, reverse=True)
+    return sides
+
+
+def hero_trips_board_boat_pair_rank(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> int | None:
+    """Pair rank of hero's full house on a trips board, or None."""
+    trips = board_trips_rank(board_cards)
+    if trips is None:
+        return None
+    hero = hero_full_house_trips_pair(hole_cards=hole_cards, board_cards=board_cards)
+    if hero is None or hero[0] != trips:
+        return None
+    return hero[1]
+
+
+def trips_board_boat_tier(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> str | None:
+    """'top', 'second', or 'worse' boat on a trips board; None if no boat."""
+    pair = hero_trips_board_boat_pair_rank(
+        hole_cards=hole_cards, board_cards=board_cards
+    )
+    if pair is None:
+        return None
+    sides = trips_board_side_ranks(board_cards)
+    if sides and pair == sides[0]:
+        return "top"
+    if len(sides) >= 2 and pair == sides[1]:
+        return "second"
+    return "worse"
+
+
+def trips_board_boat_invulnerable(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> bool:
+    """Top boat whose pair rank cannot be overtaken by a later board card."""
+    if trips_board_boat_tier(hole_cards=hole_cards, board_cards=board_cards) != "top":
+        return False
+    pair = hero_trips_board_boat_pair_rank(
+        hole_cards=hole_cards, board_cards=board_cards
+    )
+    trips = board_trips_rank(board_cards)
+    if pair is None or trips is None:
+        return False
+    best_possible = 13 if trips == 14 else 14
+    return pair >= best_possible
+
+
+def hero_has_quads_on_trips_board(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> bool:
+    trips = board_trips_rank(board_cards)
+    if trips is None:
+        return False
+    hole_r = [card_rank(c) for c in hole_cards]
+    return trips in hole_r
 
 
 def has_full_house_or_better(*, hole_cards: list[str], board_cards: list[str]) -> bool:
@@ -204,6 +316,18 @@ def hero_weak_one_card_board_trips(
         hole_cards=hole_cards, board_cards=board_cards
     )
     return tier is not None and tier >= 3
+
+
+def hero_strong_one_card_board_trips(
+    *,
+    hole_cards: list[str],
+    board_cards: list[str],
+) -> bool:
+    """Nut or second-nut trips kicker (one hole card + board pair)."""
+    tier = hero_trips_kicker_tier(
+        hole_cards=hole_cards, board_cards=board_cards
+    )
+    return tier is not None and tier <= 2
 
 
 def has_made_straight(*, hole_cards: list[str], board_cards: list[str]) -> bool:

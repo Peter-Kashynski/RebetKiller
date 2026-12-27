@@ -285,6 +285,8 @@ def discover_watch_logs(runs_dir: Path) -> list[Path]:
 
 def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
     """Drop obvious table buy-ins from older logs that lack pot/invest metadata."""
+    from src.stats.hand_pnl_console import hand_pnl_skip_top_up_artifact
+
     profit_chips = float(rec.get("profit_chips") or 0.0)
     bb = float(rec.get("bb_size") or 0.0)
     if bb <= 0.01:
@@ -294,6 +296,17 @@ def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
     max_pot = rec.get("hand_max_pot")
     invested = float(rec.get("hero_invested_chips") or 0.0)
     buy_ex = float(rec.get("buy_in_excluded_chips") or 0.0)
+    saw_flop = bool(rec.get("hero_saw_flop"))
+    pot_f = float(max_pot) if max_pot is not None else 0.0
+    if hand_pnl_skip_top_up_artifact(
+        saw_flop=saw_flop,
+        profit_chips=profit_chips,
+        bb_size=bb,
+        max_pot=pot_f,
+        buy_in_excluded_chips=buy_ex,
+        hero_invested_chips=invested,
+    ):
+        return 0.0, 0.0
     start = rec.get("hero_stack_start")
     end = rec.get("hero_stack_end")
     stack_delta = (
@@ -321,6 +334,20 @@ def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
         if profit_chips >= TABLE_REBUY_CHIPS * 0.9:
             profit_chips = 0.0
             profit_bb = 0.0
+
+    # Leave/reseat can drop the stack to a new buy-in (99 → 50) on a fold.
+    # A hand cannot lose more chips than hero put in, and a fold cannot lose
+    # more than the pot that was actually contested.
+    if (
+        profit_chips < 0
+        and rec.get("hero_invested_chips") is not None
+        and (-profit_chips) > invested + bb
+        and max_pot is not None
+        and pot_f > 0.01
+        and (-profit_chips) > pot_f + bb
+    ):
+        profit_chips = -invested if invested > 0.01 else 0.0
+        profit_bb = profit_chips / bb
 
     return profit_chips, profit_bb
 
@@ -374,9 +401,15 @@ def _apply_hand_pnl_record(
         day_key = _day_key_from_record(rec)
         if rec.get("skip_daily_top_wins"):
             pass
-        elif profit_bb > DAILY_BIG_HAND_MIN_BB and profit_chips > 0:
+        else:
             shot = rec.get("win_screenshot")
-            if shot and _screenshot_data_url(str(shot)):
+            qualifies = profit_bb > DAILY_BIG_HAND_MIN_BB and profit_chips > 0
+            # Real big wins used to set dashboard_screenshot too; only hide
+            # captures that are not a qualifying daily big hand.
+            test_capture = bool(rec.get("dashboard_screenshot"))
+            if shot and _screenshot_data_url(str(shot)) and (
+                qualifies or test_capture
+            ):
                 hist = rec.get("hand_history")
                 report.big_wins.append(
                     BigWinHand(
@@ -388,7 +421,7 @@ def _apply_hand_pnl_record(
                         hand_history=str(hist) if hist else None,
                         win_screenshot=str(shot),
                         log_seq=log_seq,
-                        dashboard_test_capture=bool(rec.get("dashboard_screenshot")),
+                        dashboard_test_capture=test_capture,
                     )
                 )
 

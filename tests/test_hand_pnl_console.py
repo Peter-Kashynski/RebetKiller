@@ -1,42 +1,72 @@
 from src.stats.hand_pnl_console import (
-    hand_pnl_console_line,
     hand_pnl_console_visible,
+    hand_pnl_skip_top_up_artifact,
 )
 
 
-def test_console_line_no_chips_suffix():
-    assert hand_pnl_console_line(-1.75, 0.5) == "★ Hand: LOST -3.5 bb"
-    assert hand_pnl_console_line(2.0, 0.5) == "★ Hand: WON +4.0 bb"
-
-
-def test_hide_open_fold_and_blind_giveups():
-    bb = 0.5
-    assert not hand_pnl_console_visible(
-        saw_flop=False, profit_chips=0.0, bb_size=bb, hero_invested_chips=0.0
-    )
-    assert not hand_pnl_console_visible(
-        saw_flop=False, profit_chips=-0.25, bb_size=bb, hero_invested_chips=0.25
-    )
-    assert not hand_pnl_console_visible(
-        saw_flop=False, profit_chips=-0.5, bb_size=bb, hero_invested_chips=0.5
-    )
-    # Invest tracking can overshoot; still hide blind-level preflop loss.
-    assert not hand_pnl_console_visible(
-        saw_flop=False, profit_chips=-0.5, bb_size=bb, hero_invested_chips=2.0
-    )
-    assert not hand_pnl_console_visible(
-        saw_flop=False, profit_chips=-1.0, bb_size=1.0, hero_invested_chips=2.0
+def test_skip_after_buy_in_excluded_near_zero():
+    assert hand_pnl_skip_top_up_artifact(
+        saw_flop=False,
+        profit_chips=-0.1,
+        bb_size=0.5,
+        max_pot=0.75,
+        buy_in_excluded_chips=2.75,
+        hero_invested_chips=0.0,
     )
 
 
-def test_show_preflop_steal_and_call_fold_wars():
-    bb = 0.5
+def test_skip_no_flop_rebuy_bookkeeping_fake_loss():
+    assert hand_pnl_skip_top_up_artifact(
+        saw_flop=False,
+        profit_chips=-3.5,
+        bb_size=0.5,
+        max_pot=0.75,
+        buy_in_excluded_chips=3.0,
+        hero_invested_chips=0.25,
+    )
+
+
+def test_do_not_skip_bb_preflop_fold():
+    assert not hand_pnl_skip_top_up_artifact(
+        saw_flop=False,
+        profit_chips=-0.5,
+        bb_size=0.5,
+        max_pot=1.0,
+        buy_in_excluded_chips=0.0,
+        hero_invested_chips=0.5,
+    )
+
+
+def test_do_not_skip_flop_hand():
+    assert not hand_pnl_skip_top_up_artifact(
+        saw_flop=True,
+        profit_chips=-7.0,
+        bb_size=0.5,
+        max_pot=10.0,
+        buy_in_excluded_chips=0.0,
+        hero_invested_chips=5.0,
+    )
+
+
+def test_hide_break_even_open_fold_even_if_saw_flop_stale():
+    assert not hand_pnl_console_visible(
+        saw_flop=True,
+        profit_chips=0.0,
+        bb_size=0.5,
+        hero_invested_chips=0.0,
+    )
+
+
+def test_hide_blind_fold_show_real_loss():
+    assert not hand_pnl_console_visible(
+        saw_flop=False,
+        profit_chips=-0.5,
+        bb_size=0.5,
+        hero_invested_chips=0.5,
+    )
     assert hand_pnl_console_visible(
-        saw_flop=False, profit_chips=1.5, bb_size=bb, hero_invested_chips=1.0
-    )
-    assert hand_pnl_console_visible(
-        saw_flop=False, profit_chips=-3.0, bb_size=bb, hero_invested_chips=3.0
-    )
-    assert not hand_pnl_console_visible(
-        saw_flop=True, profit_chips=0.0, bb_size=bb, hero_invested_chips=0.0
+        saw_flop=True,
+        profit_chips=-3.0,
+        bb_size=0.5,
+        hero_invested_chips=6.0,
     )

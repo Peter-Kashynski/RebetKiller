@@ -38,6 +38,42 @@
       "problemMatcher": []
     },
     {
+      "label": "Browser: Vivaldi CDP :9225",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ". '${workspaceFolder}/tools/Set-TerminalLabel.ps1' -Label 'RebetKiller · Vivaldi window :9225'; & '${workspaceFolder}/tools/launch_vivaldi_cdp.ps1'"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "group": "rebet-browser"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Browser: Edge CDP :9226",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        ". '${workspaceFolder}/tools/Set-TerminalLabel.ps1' -Label 'RebetKiller · Edge window :9226'; & '${workspaceFolder}/tools/launch_edge_cdp.ps1'"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "group": "rebet-browser"
+      },
+      "problemMatcher": []
+    },
+    {
       "label": "Browser: Brave Private CDP :9224",
       "type": "shell",
       "command": "powershell",

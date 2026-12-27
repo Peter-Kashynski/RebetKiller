@@ -189,6 +189,14 @@ def run_loop(
         print("ERROR: --dom-first could not initialize CDP reader.")
         return 1
 
+    if dom_first:
+        try:
+            from src.stats.profit_canvas import ensure_pnl_reload_background
+
+            ensure_pnl_reload_background()
+        except Exception:
+            pass
+
     act_mode = dom_first and not watch
     if watch or dom_first:
         if act_mode:
@@ -196,28 +204,21 @@ def run_loop(
             delay_note = (
                 ", street-timed delay" if strategy in HUMAN_DELAY_STRATEGIES else ""
             )
+            compact_log = "" if print_events else " · compact log"
             print(
-                f"ACT — {strategy_label}{delay_note}{log_note} "
-                f"(CDP {dom_reader.cfg.cdp_url}). Ctrl+C to stop."
+                f"ACT — {strategy_label}{delay_note}{log_note}{compact_log} "
+                f"· CDP {dom_reader.cfg.cdp_url} · Ctrl+C"
             )
-            if top_up is not None and dom_cfg.top_up_enabled and dom_cfg.top_up_buy_in_chips > 0:
-                min_stack = dom_cfg.top_up_buy_in_chips * dom_cfg.top_up_threshold
-                print(
-                    f"  Top-up: after fold, stack < {min_stack:.0f} chips "
-                    f"({dom_cfg.top_up_threshold:.0%} of {dom_cfg.top_up_buy_in_chips:.0f}) "
-                    f"→ leave, open seat, max buy-in "
-                    f"(manual leave OK; pause: .\\tools\\pause_auto_reseat.ps1)"
-                )
-            elif top_up is not None and not dom_cfg.top_up_enabled:
-                print("  Top-up: disabled in dom config")
-            if top_up is not None and dom_cfg.min_players_at_table > 0:
-                mp = dom_cfg.min_players_at_table
-                print(
-                    f"  Table fill: leave at {mp - 1} or fewer seated; "
-                    f"sit when {mp}+ at table"
-                )
-            if log_path and not print_events:
-                print("  (JSON → log only; use --print-events for full debug JSON)")
+            if top_up is not None:
+                bits: list[str] = []
+                if dom_cfg.top_up_enabled and dom_cfg.top_up_buy_in_chips > 0:
+                    bits.append(f"top-up < {dom_cfg.top_up_threshold:.0%}")
+                elif not dom_cfg.top_up_enabled:
+                    bits.append("no top-up")
+                if dom_cfg.min_players_at_table > 0:
+                    bits.append(f"fill ≥ {dom_cfg.min_players_at_table}")
+                if bits:
+                    print("  " + " · ".join(bits))
         elif dom_first:
             print("DOM-first mode — Chrome page only (no screen vision).")
             mode = "on DOM change" if dom_on_change else f"fixed {fps} Hz"
@@ -262,6 +263,28 @@ def run_loop(
         nonlocal last_action_key, last_watch_key, act_ready_at
         nonlocal last_hero_turn_sig, last_delay_sig, preflop_deal_ready_at
         nonlocal hand_stack_start, console_preflop_lines, console_hand_postflop
+        if dom_first:
+            try:
+                from src.stats.profit_canvas import poll_canvas_pnl_reload_request
+
+                poll_canvas_pnl_reload_request(quiet=True)
+            except OSError:
+                pass
+            except Exception:
+                pass
+        if dom_first and dom_reader is not None and tracker.hand_number > 0:
+            from src.stats.capture_next_showdown import capture_next_showdown_armed
+            from src.stats.win_screenshot import buffer_showdown_screenshot
+
+            buffer_showdown_screenshot(
+                showdown_shot_buf,
+                dom_reader,
+                raw,
+                hand_number=tracker.hand_number,
+                log_path=log_path,
+                observer_showdown=capture_next_showdown_armed(),
+            )
+
         snap, events = tracker.update(raw)
         # Stabilizer wants 2 agreeing frames in live mode.
         if not image_path and not dom_first:
@@ -271,17 +294,31 @@ def run_loop(
             snap, events2 = tracker.update(raw)
             events.extend(events2)
 
-        if dom_first and dom_reader is not None and tracker.hand_number > 0:
-            from src.stats.win_screenshot import buffer_showdown_screenshot
-
-            buffer_showdown_screenshot(
-                showdown_shot_buf,
-                dom_reader,
-                snap,
-                hand_number=tracker.hand_number,
-                log_path=log_path,
-                observer_showdown=False,
-            )
+        top_up_paused = False
+        top_up_just_completed = False
+        if act_mode and not dry_run and top_up is not None and dom_reader is not None:
+            top_up_paused = top_up.tick(dom_reader, snap, quiet=watch)
+            top_up_done = top_up.consume_completed()
+            if top_up_done is not None:
+                top_up_just_completed = True
+                tracker.note_top_up(
+                    top_up_done.stack_before, top_up_done.stack_after
+                )
+                if log_file:
+                    log_file.write(
+                        json.dumps(
+                            {
+                                "event": "top_up",
+                                "ts": _utc_ts(),
+                                "stack_before": top_up_done.stack_before,
+                                "stack_after": top_up_done.stack_after,
+                            }
+                        )
+                        + "\n"
+                    )
+                    log_file.flush()
+                if not watch:
+                    print(top_up_done.console_line())
 
         for ev in events:
             if ev.event == "hand_start":
@@ -301,6 +338,7 @@ def run_loop(
                 from src.stats.hand_pnl_console import (
                     hand_pnl_console_line,
                     hand_pnl_console_visible,
+                    hand_pnl_skip_top_up_artifact,
                 )
 
                 show_pnl_console = False
@@ -342,12 +380,27 @@ def run_loop(
                         profit_chips = end_stack - stack_open - buy_in_excluded
                     elif start_stack is not None:
                         profit_chips = end_stack - start_stack - buy_in_excluded
+                    if top_up_just_completed:
+                        profit_chips = None
+                    elif profit_chips is not None and abs(profit_chips) < 0.05:
+                        profit_chips = 0.0
                     if profit_chips is not None:
-                        show_pnl_console = hand_pnl_console_visible(
+                        skip_console_artifact = hand_pnl_skip_top_up_artifact(
                             saw_flop=saw_flop,
                             profit_chips=profit_chips,
                             bb_size=bb,
+                            max_pot=max_pot or 0.0,
+                            buy_in_excluded_chips=buy_in_excluded,
                             hero_invested_chips=invested,
+                        )
+                        show_pnl_console = (
+                            hand_pnl_console_visible(
+                                saw_flop=saw_flop,
+                                profit_chips=profit_chips,
+                                bb_size=bb,
+                                hero_invested_chips=invested,
+                            )
+                            and not skip_console_artifact
                         )
                         if compact_end and show_pnl_console and console_preflop_lines:
                             for line in console_preflop_lines:
@@ -371,26 +424,92 @@ def run_loop(
                         }
                         if ev.action_line:
                             pnl_payload["hand_history"] = ev.action_line
+                        from src.stats.capture_next_showdown import (
+                            capture_next_showdown_armed,
+                            consume_capture_next_showdown_flag,
+                        )
+                        from src.stats.capture_next_win import (
+                            capture_next_win_armed,
+                            consume_capture_next_win_flag,
+                        )
                         from src.stats.strategy_pnl import DAILY_BIG_HAND_MIN_BB
-                        from src.stats.win_screenshot import capture_big_win_screenshot
+                        from src.stats.win_screenshot import (
+                            capture_big_win_screenshot,
+                            capture_win_screenshot,
+                            dashboard_showdown_capture_ready,
+                            hand_reached_showdown,
+                            observer_showdown_capture_ready,
+                        )
 
                         if dom_first and dom_reader is not None:
-                            won_big = (
-                                profit_chips > bb * DAILY_BIG_HAND_MIN_BB
+                            sd_armed = capture_next_showdown_armed()
+                            win_armed = capture_next_win_armed()
+                            won_big = profit_chips > 0 and profit_chips > bb * (
+                                DAILY_BIG_HAND_MIN_BB
                             )
+                            shot = None
                             if won_big:
-                                showdown_shot_buf.take_for_hand(ev.hand_number)
-                                shot = capture_big_win_screenshot(
-                                    dom_reader,
-                                    log_path=log_path,
-                                    hand_number=ev.hand_number,
-                                    ts=ts,
+                                shot = showdown_shot_buf.take_for_hand(
+                                    ev.hand_number
                                 )
+                                if not shot:
+                                    shot = capture_big_win_screenshot(
+                                        dom_reader,
+                                        log_path=log_path,
+                                        hand_number=ev.hand_number,
+                                        ts=ts,
+                                    )
+                                if shot:
+                                    pnl_payload["win_screenshot"] = shot
+                                    print(
+                                        f"★ Big win screenshot (+{profit_chips / bb:.1f} bb)"
+                                    )
+                                if sd_armed:
+                                    consume_capture_next_showdown_flag()
+                            elif win_armed and profit_chips > 0:
+                                shot = showdown_shot_buf.take_for_hand(
+                                    ev.hand_number
+                                )
+                                if not shot:
+                                    shot = capture_big_win_screenshot(
+                                        dom_reader,
+                                        log_path=log_path,
+                                        hand_number=ev.hand_number,
+                                        ts=ts,
+                                    )
                                 if shot:
                                     pnl_payload["win_screenshot"] = shot
                                     pnl_payload["dashboard_screenshot"] = True
+                                    consume_capture_next_win_flag()
                                     print(
-                                        f"★ Big win screenshot (+{profit_chips / bb:.1f} bb)"
+                                        f"★ Dashboard test screenshot saved ({profit_chips / bb:.1f} bb)"
+                                    )
+                            elif sd_armed:
+                                shot = showdown_shot_buf.take_for_hand(
+                                    ev.hand_number,
+                                    showdown_test_only=True,
+                                )
+                                if not shot:
+                                    shot = showdown_shot_buf.take_for_hand(
+                                        ev.hand_number
+                                    )
+                                if not shot and (
+                                    observer_showdown_capture_ready(snap)
+                                    or dashboard_showdown_capture_ready(snap)
+                                    or hand_reached_showdown(snap)
+                                ):
+                                    shot = capture_win_screenshot(
+                                        dom_reader,
+                                        log_path=log_path,
+                                        hand_number=ev.hand_number,
+                                        ts=ts,
+                                    )
+                                if shot:
+                                    pnl_payload["win_screenshot"] = shot
+                                    pnl_payload["dashboard_screenshot"] = True
+                                    consume_capture_next_showdown_flag()
+                                    print(
+                                        "★ Dashboard test screenshot saved (showdown)"
                                     )
                         if log_file:
                             log_file.write(json.dumps(pnl_payload) + "\n")
@@ -437,16 +556,8 @@ def run_loop(
             act_ready_at = None
             last_hero_turn_sig = None
             last_delay_sig = None
-        if act_mode and not dry_run and top_up is not None and dom_reader is not None:
-            if top_up.tick(dom_reader, snap, quiet=watch):
-                return
-            top_up_done = top_up.consume_completed()
-            if top_up_done is not None:
-                tracker.note_top_up(
-                    top_up_done.stack_before, top_up_done.stack_after
-                )
-                if not watch:
-                    print(top_up_done.console_line())
+        if top_up_paused:
+            return
         if watch or not snap.hero_to_act:
             return
 

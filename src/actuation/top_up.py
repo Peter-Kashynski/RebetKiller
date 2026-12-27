@@ -9,7 +9,6 @@ from src.actuation.dom_clicker import (
     click_empty_seat,
     click_leave_seat,
     click_take_seat,
-    click_tcm_button,
     leave_seat_visible,
     read_intended_stack_max_buy_in,
     set_intended_stack_to_max,
@@ -30,6 +29,10 @@ STEP_TIMEOUT_S = 45.0
 POLL_GAP_S = 0.35
 PICK_SEAT_POLL_S = 0.12
 POST_TOP_UP_COOLDOWN_S = 12.0
+# After leaving a short table, avoid immediate pick_seat (leave/rejoin loops).
+SHORT_TABLE_REJOIN_COOLDOWN_S = 30.0
+# Ignore brief seated/unseated DOM flicker so the buy-in line is not reprinted.
+UNSEATED_BUYIN_CLEAR_S = 2.5
 def _confirmed_hero_seat(snap: HandSnapshot):
     """Hero seat from DOM (You) discovery — name field strips '(You)' so use is_hero."""
     for seat in snap.seats.values():
@@ -150,6 +153,25 @@ def _hero_anchor(snap: HandSnapshot) -> str | None:
     return None
 
 
+def _hero_in_active_hand(snap: HandSnapshot) -> bool:
+    """Dealt in and not folded — finish the hand before LEAVE SEAT."""
+    if snap.hero_folded:
+        return False
+    return len(snap.hero_hole_cards) >= 2
+
+
+def stack_below_top_up_threshold(
+    stack: float,
+    cfg: TopUpConfig,
+    *,
+    buy_in_chips: float,
+) -> bool:
+    if buy_in_chips <= 0:
+        return False
+    floor = buy_in_chips * cfg.threshold - 0.05
+    return stack < floor
+
+
 def needs_top_up(
     snap: HandSnapshot,
     cfg: TopUpConfig,
@@ -162,7 +184,7 @@ def needs_top_up(
     buy_in = buy_in_chips if buy_in_chips is not None else cfg.buy_in_chips
     if buy_in <= 0:
         return False
-    return stack < buy_in * cfg.threshold
+    return stack_below_top_up_threshold(stack, cfg, buy_in_chips=buy_in)
 
 
 def _log(msg: str, *, quiet: bool) -> None:
@@ -194,6 +216,15 @@ class TopUpRunner:
     _intended_buy_in: float | None = field(default=None, repr=False)
     _leave_for_short_table: bool = field(default=False, repr=False)
     _short_table_join: bool = field(default=False, repr=False)
+    _hero_was_seated: bool = field(default=False, repr=False)
+    _last_seated_stack: float | None = field(default=None, repr=False)
+    _manual_leave_no_reseat: bool = field(default=False, repr=False)
+    # Learned from Intended Stack dialog when sitting (50 / 25 / etc.); survives reset().
+    _table_max_buy_in: float | None = field(default=None, repr=False)
+    _logged_table_buy_in: bool = field(default=False, repr=False)
+    _unseated_idle_at: float = field(default=0.0, repr=False)
+    _logged_seat_pick: str | None = field(default=None, repr=False)
+    _planned_seat: str | None = field(default=None, repr=False)
 
     def consume_completed(self) -> TopUpResult | None:
         result = self._pending_result
@@ -201,7 +232,9 @@ class TopUpRunner:
         return result
 
     def table_buy_in(self, reader: RebetDomReader | None = None) -> float:
-        """Table max buy-in: seat-dialog max when open, else config default."""
+        """Table max buy-in: learned at sit, then live dialog, else config fallback."""
+        if self._table_max_buy_in is not None and self._table_max_buy_in > 0:
+            return self._table_max_buy_in
         if self._active_buy_in is not None and self._active_buy_in > 0:
             return self._active_buy_in
         if reader is not None:
@@ -213,10 +246,72 @@ class TopUpRunner:
     def min_stack(self, reader: RebetDomReader | None = None) -> float:
         return self.table_buy_in(reader) * self.cfg.threshold
 
+    def remember_table_buy_in(
+        self, value: float | None, *, reader: RebetDomReader | None = None
+    ) -> None:
+        if value is None or value <= 0:
+            return
+        self._table_max_buy_in = float(value)
+        self._active_buy_in = float(value)
+
     def _sync_buy_in_from_dialog(self, reader: RebetDomReader) -> None:
         dom_max = read_intended_stack_max_buy_in(reader)
         if dom_max is not None:
-            self._active_buy_in = dom_max
+            self.remember_table_buy_in(dom_max)
+
+    def _log_learned_buy_in_once(
+        self, reader: RebetDomReader | None, *, quiet: bool
+    ) -> None:
+        if self._logged_table_buy_in or self._table_max_buy_in is None:
+            return
+        buy = self._table_max_buy_in
+        min_st = buy * self.cfg.threshold
+        _log(
+            f"★ Table buy-in {buy:.0f} chips — rebuy when stack < {min_st:.0f} "
+            f"({self.cfg.threshold:.0%} of max)",
+            quiet=quiet,
+        )
+        self._logged_table_buy_in = True
+
+    def _clear_learned_buy_in_if_unseated(
+        self,
+        snap: HandSnapshot,
+        reader: RebetDomReader,
+        *,
+        now: float,
+    ) -> None:
+        if self.phase != "idle":
+            return
+        if now < self._cooldown_until:
+            return
+        if _hero_effectively_seated(snap, reader, self.prefer_anchor):
+            self._unseated_idle_at = 0.0
+            return
+        if self._unseated_idle_at <= 0:
+            self._unseated_idle_at = now
+            return
+        if now - self._unseated_idle_at < UNSEATED_BUYIN_CLEAR_S:
+            return
+        self._table_max_buy_in = None
+        self._logged_table_buy_in = False
+        self._unseated_idle_at = 0.0
+
+    def _infer_table_buy_in_from_hero_stack(
+        self, snap: HandSnapshot, reader: RebetDomReader
+    ) -> None:
+        """When seated without a learned max, treat current stack as table cap if sensible."""
+        if self._table_max_buy_in is not None:
+            return
+        if not _hero_effectively_seated(snap, reader, self.prefer_anchor):
+            return
+        stack = _hero_stack(snap)
+        if stack is None or stack < 5:
+            return
+        fallback = self.cfg.buy_in_chips
+        lo = fallback * self.cfg.threshold - 0.5
+        hi = fallback * 1.05 + 0.05
+        if lo <= stack <= hi:
+            self.remember_table_buy_in(fallback)
 
     def reset(self) -> None:
         self.phase = "idle"
@@ -232,9 +327,38 @@ class TopUpRunner:
         self._intended_buy_in = None
         self._leave_for_short_table = False
         self._short_table_join = False
+        self._logged_seat_pick = None
+        self._planned_seat = None
 
     def _idle_blocked(self, now: float) -> bool:
-        return self.cfg.test_mode and now < self._cooldown_until
+        """After a reseat/top-up, skip low-stack leave until stack/pot settle."""
+        return now < self._cooldown_until
+
+    def _track_manual_leave_above_threshold(
+        self,
+        snap: HandSnapshot,
+        reader: RebetDomReader,
+    ) -> None:
+        """User LEAVE SEAT while stack is healthy — do not auto pick a seat again."""
+        hero_seated = _hero_effectively_seated(snap, reader, self.prefer_anchor)
+        if hero_seated:
+            self._manual_leave_no_reseat = False
+            self._hero_was_seated = True
+            stack = _hero_stack(snap)
+            if stack is not None:
+                self._last_seated_stack = stack
+            return
+        if (
+            self._hero_was_seated
+            and self.phase == "idle"
+            and self._last_seated_stack is not None
+        ):
+            buy_in = self.table_buy_in(reader)
+            if not stack_below_top_up_threshold(
+                self._last_seated_stack, self.cfg, buy_in_chips=buy_in
+            ):
+                self._manual_leave_no_reseat = True
+        self._hero_was_seated = False
 
     def _arm(
         self, snap: HandSnapshot, phase: str, now: float, *, reseat: bool = False
@@ -278,6 +402,11 @@ class TopUpRunner:
         tm = self.cfg.test_mode
         now = time.monotonic()
         if self.phase == "idle":
+            self._track_manual_leave_above_threshold(snap, reader)
+            self._clear_learned_buy_in_if_unseated(snap, reader, now=now)
+            if take_seat_visible(reader):
+                self._sync_buy_in_from_dialog(reader)
+            self._infer_table_buy_in_from_hero_stack(snap, reader)
             buy_in = self.table_buy_in(reader)
             if self._idle_blocked(now):
                 return False
@@ -286,15 +415,19 @@ class TopUpRunner:
             hero_seated = _hero_effectively_seated(
                 snap, reader, self.prefer_anchor
             )
+            block_auto_reseat = self._manual_leave_no_reseat
 
             if (
                 min_p > 0
                 and not hero_seated
+                and not block_auto_reseat
                 and table_has_min_players(snap, min_p, hero_seated=False)
             ):
                 if take_seat_visible(reader):
+                    self._sync_buy_in_from_dialog(reader)
                     self._arm(snap, "take", now, reseat=True)
                     self._short_table_join = True
+                    self._log_learned_buy_in_once(reader, quiet=log_quiet)
                     _log(
                         f"★ Table fill: {min_p}+ players — take seat",
                         quiet=log_quiet,
@@ -314,11 +447,9 @@ class TopUpRunner:
                 and not table_has_min_players(snap, min_p, hero_seated=True)
                 and not self.cfg.test_mode
             ):
-                action_labels = {lbl.upper() for lbl in snap.action_labels}
-                if snap.hero_to_act and "FOLD" in action_labels:
-                    click_tcm_button(reader, "FOLD", dry_run=dry_run)
-                    return True
-                if not snap.hero_to_act and leave_seat_visible(reader):
+                if snap.hero_to_act or _hero_in_active_hand(snap):
+                    return False
+                if leave_seat_visible(reader):
                     self._arm(snap, "leave", now)
                     self._leave_for_short_table = True
                     n = _occupied_seat_count(snap)
@@ -327,13 +458,11 @@ class TopUpRunner:
                         quiet=log_quiet,
                     )
                     return True
-                if snap.hero_folded or not table_has_min_players(
-                    snap, min_p, hero_seated=True
-                ):
-                    return True
+                return True
 
             if (
                 self.cfg.auto_reseat_when_unseated
+                and not block_auto_reseat
                 and not _hero_effectively_seated(
                     snap, reader, self.prefer_anchor
                 )
@@ -374,6 +503,7 @@ class TopUpRunner:
                     )
                     return True
                 return False
+            self._log_learned_buy_in_once(reader, quiet=log_quiet)
             if not needs_top_up(snap, self.cfg, buy_in_chips=buy_in):
                 return False
             if snap.hero_to_act:
@@ -426,7 +556,14 @@ class TopUpRunner:
             ):
                 if self._leave_for_short_table:
                     self._leave_for_short_table = False
+                    cooldown = now + SHORT_TABLE_REJOIN_COOLDOWN_S
                     self.reset()
+                    self._cooldown_until = cooldown
+                    _log(
+                        f"★ Short table: left — pausing auto reseat for "
+                        f"{SHORT_TABLE_REJOIN_COOLDOWN_S:.0f}s",
+                        quiet=log_quiet,
+                    )
                 else:
                     min_p = self.cfg.min_players_at_table
                     if min_p > 0 and not table_has_min_players(
@@ -459,16 +596,35 @@ class TopUpRunner:
                     self.reset()
                     return False
             if take_seat_visible(reader):
+                self._sync_buy_in_from_dialog(reader)
+                self._log_learned_buy_in_once(reader, quiet=log_quiet)
                 self.phase = "take"
                 self.step_at = now
                 return True
             if now - self.step_at >= PICK_SEAT_POLL_S:
-                pref = (
-                    int(self.prefer_anchor)
-                    if self.prefer_anchor and self.prefer_anchor.isdigit()
-                    else None
+                from src.actuation.seat_pick import open_seat_anchors, pick_seat
+
+                open_now = {str(n) for n in open_seat_anchors(snap)}
+                if self._planned_seat and open_now and self._planned_seat not in open_now:
+                    self._planned_seat = None
+                    self._logged_seat_pick = None
+                if self._planned_seat is None:
+                    pick = pick_seat(
+                        snap, buy_in_chips=self.table_buy_in(reader)
+                    )
+                    if pick is not None:
+                        self._planned_seat = pick.anchor
+                        if self._logged_seat_pick != pick.anchor:
+                            _log(pick.console_line(), quiet=log_quiet)
+                            self._logged_seat_pick = pick.anchor
+                prefs: list[int | str] = []
+                if self._planned_seat:
+                    prefs.append(self._planned_seat)
+                elif self.prefer_anchor and self.prefer_anchor.isdigit():
+                    prefs.append(self.prefer_anchor)
+                res = click_empty_seat(
+                    reader, prefer_anchors=prefs, dry_run=dry_run
                 )
-                res = click_empty_seat(reader, prefer_anchor=pref, dry_run=dry_run)
                 if res.ok:
                     self._picked_seat = res.label
                     _step_log(
@@ -512,12 +668,14 @@ class TopUpRunner:
                         )
                         if res.label:
                             try:
-                                self._active_buy_in = float(res.label)
-                                self._intended_buy_in = float(res.label)
+                                val = float(res.label)
+                                self._intended_buy_in = val
+                                self.remember_table_buy_in(val)
                             except ValueError:
                                 pass
                         else:
                             self._intended_buy_in = float(fallback)
+                            self.remember_table_buy_in(float(fallback))
                     else:
                         _log(
                             f"★ Top-up: set stack failed ({res.reason}) — trying take seat",
@@ -544,13 +702,23 @@ class TopUpRunner:
             seated_ok = hero is not None and hero.occupied
             if not seated_ok and leave_seat_visible(reader):
                 seated_ok = True
-            if seated_ok and stack is not None and stack >= self.min_stack(reader):
+            if self._intended_buy_in is not None:
+                self.remember_table_buy_in(self._intended_buy_in)
+            if self._table_max_buy_in is not None:
+                min_need = self._table_max_buy_in * self.cfg.threshold
+            elif self._intended_buy_in is not None:
+                min_need = self._intended_buy_in * self.cfg.threshold
+            else:
+                min_need = self.min_stack(reader)
+            if seated_ok and stack is not None and stack >= min_need - 0.05:
+                if self._pending_result is not None:
+                    return True
                 before = self._stack_before if self._stack_before is not None else stack
                 done = TopUpResult(
                     stack_before=float(before),
                     stack_after=float(stack),
                     seat_anchor=self._picked_seat,
-                    buy_in_chips=self._intended_buy_in,
+                    buy_in_chips=self._intended_buy_in or self._table_max_buy_in,
                     reseat=self._reseat_flow,
                 )
                 cooldown = now + POST_TOP_UP_COOLDOWN_S

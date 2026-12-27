@@ -99,3 +99,19 @@ def union(*sets: frozenset[str]) -> frozenset[str]:
     for s in sets:
         out |= set(s)
     return frozenset(out)
+
+
+def all_broadway_combos() -> frozenset[str]:
+    """Every suited/offsuit combo and pair with both ranks T or higher."""
+    broad = RANKS[8:]
+    out: set[str] = set()
+    for i, r1 in enumerate(broad):
+        for r2 in broad:
+            i1, i2 = _ix(r1), _ix(r2)
+            if i1 == i2:
+                out.add(f"{r1}{r2}")
+                continue
+            hi, lo = (r1, r2) if i1 > i2 else (r2, r1)
+            out.add(f"{hi}{lo}s")
+            out.add(f"{hi}{lo}o")
+    return frozenset(out)

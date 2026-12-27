@@ -18,6 +18,20 @@ function Test-RebetBotLog {
     return [bool]$running
 }
 
+function Start-PnlReloadWatchIfNeeded {
+    $root = Join-Path $PSScriptRoot ".."
+    $listening = $false
+    try {
+        $listening = [bool](Get-NetTCPConnection -LocalPort 18765 -State Listen -ErrorAction SilentlyContinue)
+    } catch {
+        $listening = $false
+    }
+    if ($listening) { return }
+    $py = Join-Path $root ".venv\Scripts\python.exe"
+    if (-not (Test-Path $py)) { $py = "python" }
+    Start-Process -FilePath $py -ArgumentList "tools\pnl_canvas_reload_watch.py" -WorkingDirectory $root -WindowStyle Hidden | Out-Null
+}
+
 function Start-RebetKillerBot {
     param(
         [Parameter(Mandatory)][string]$Label,
@@ -27,6 +41,7 @@ function Start-RebetKillerBot {
     Set-Location (Join-Path $PSScriptRoot "..")
     . (Join-Path $PSScriptRoot "Set-TerminalLabel.ps1") -Label $Label
     Stop-RebetBotLog -LogPath $LogPath
+    Start-PnlReloadWatchIfNeeded
     Clear-Host
     $venv = Join-Path $PWD ".venv\Scripts\Activate.ps1"
     if (Test-Path $venv) { . $venv }

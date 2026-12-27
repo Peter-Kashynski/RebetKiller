@@ -28,6 +28,8 @@ class HandSnapshot:
     opponent_folded: bool = False
     hero_checked: bool = False
     opponent_checked: bool = False
+    # Sticky: hero checked this street, even if the CHECK badge later disappears.
+    hero_checked_this_street: bool = False
     board_cards: list[str] = field(default_factory=list)
     hero_hole_cards: list[str] = field(default_factory=list)
     opponent_hole_cards: list[str] = field(default_factory=list)
@@ -35,9 +37,16 @@ class HandSnapshot:
     occupied_seat_count: int = 0
     acting_seat_anchor: str | None = None
     preflop_raiser_anchor: str | None = None
-    # "called" | "check_check" after QQ+ top-set flop line
+    # "called" | "check_check" | "bet" after flop action
     premium_top_set_flop_line: str | None = None
+    # Turn had no street wager before river (check-check through turn).
+    turn_street_check_through: bool = False
+    # "check" | "called" | "bet_called" | "bet_raised_called" after turn closes.
+    hero_turn_wager_line: str | None = None
     hero_bb_limped_pot: bool = False
+    hero_saw_flop: bool = False
+    # BB this hand — limp pot, call open, or blind defend (not just limped-pot flag).
+    hero_defended_as_bb: bool = False
     # ReBet hand-over UI: white stack + yellow pot under winner (global.light).
     showdown_payout_visible: bool = False
     showdown_winner_anchor: str | None = None

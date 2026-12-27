@@ -100,6 +100,41 @@ def test_out_of_range_still_folds_bad_jam():
     assert decide_pairs_ak_strategy(snap).reason == "preflop_short_jam_fold"
 
 
+def test_micro_reopen_shove_not_short_jam_call():
+    snap = _jam_snap(
+        hero_hole=["Ah", "Kh"],
+        hero_bet=3.0,
+        to_call=1.0,
+        jam_bet=4.0,
+    )
+    assert not _facing_cheap_preflop_short_jam(snap)
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.RAISE
+    assert "pairs_ak_raise_vs_reopen_preflop" in act.reason
+
+
+def test_aks_raises_100_pct_vs_jam_and_cold_call():
+    snap = _jam_snap(
+        hero_hole=["As", "Ks"],
+        hero_bet=3.0,
+        to_call=1.0,
+        jam_bet=4.0,
+        extra_villain={
+            "3": SeatSnapshot(
+                anchor="3",
+                occupied=True,
+                stack=80.0,
+                street_bet=4.0,
+                is_hero=False,
+            ),
+        },
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.RAISE
+    assert act.raise_pot_percent == 100
+    assert "pairs_ak_raise_vs_reopen_preflop" in act.reason
+
+
 def test_ak_still_3bets_open_before_jam_rule():
     snap = HandSnapshot(
         street="preflop",

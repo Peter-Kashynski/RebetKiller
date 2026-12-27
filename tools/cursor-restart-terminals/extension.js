@@ -18,6 +18,16 @@ const BOTS = [
     names: ["Chrome", "RebetKiller · Chrome bot :9222"],
     cmd: ".\\tools\\rc.ps1",
   },
+  {
+    label: "Vivaldi",
+    names: ["Vivaldi", "RebetKiller · Vivaldi bot :9225"],
+    cmd: ".\\tools\\rv.ps1",
+  },
+  {
+    label: "Edge",
+    names: ["Edge", "Microsoft Edge", "RebetKiller · Edge bot :9226"],
+    cmd: ".\\tools\\re.ps1",
+  },
 ];
 
 function findTerminal(candidates) {

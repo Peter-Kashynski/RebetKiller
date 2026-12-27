@@ -20,6 +20,9 @@ class SeatSnapshot:
     is_hero: bool = False
     name: str | None = None
     away: bool = False
+    # ReBet seat chip HUD: wins(hands), e.g. 3(24).
+    hands_won: int | None = None
+    hands_played: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

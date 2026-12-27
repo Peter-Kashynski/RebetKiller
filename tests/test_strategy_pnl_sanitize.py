@@ -55,3 +55,39 @@ def test_legacy_real_win_kept():
     )
     assert chips == 24.85
     assert bb == 49.7
+
+
+def test_table_leave_stack_drop_not_counted_as_fold_loss():
+    chips, bb = _sanitize_logged_hand_pnl(
+        {
+            "profit_chips": -49.25,
+            "profit_bb": -98.5,
+            "bb_size": 0.5,
+            "hand_max_pot": 9.0,
+            "hero_invested_chips": 0.0,
+            "hero_stack_start": 99.25,
+            "hero_stack_end": 50.0,
+            "buy_in_excluded_chips": 0.0,
+            "hero_saw_flop": True,
+        }
+    )
+    assert chips == 0.0
+    assert bb == 0.0
+
+
+def test_real_all_in_loss_kept():
+    chips, bb = _sanitize_logged_hand_pnl(
+        {
+            "profit_chips": -20.0,
+            "profit_bb": -40.0,
+            "bb_size": 0.5,
+            "hand_max_pot": 42.0,
+            "hero_invested_chips": 20.0,
+            "hero_stack_start": 50.0,
+            "hero_stack_end": 30.0,
+            "buy_in_excluded_chips": 0.0,
+            "hero_saw_flop": True,
+        }
+    )
+    assert chips == -20.0
+    assert bb == -40.0

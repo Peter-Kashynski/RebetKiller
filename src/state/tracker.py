@@ -42,13 +42,24 @@ class HandTracker:
     last_opponent_folded: bool = False
     last_hero_checked: bool = False
     last_opponent_checked: bool = False
+    hero_checked_this_street: bool = False
     hand_number: int = 0
     _hand_open: bool = False
     _last_dealt_hole_key: tuple[str, ...] | None = None
     _hand_narrative: list[str] = field(default_factory=list)
     preflop_raiser_anchor: str | None = None
     premium_top_set_flop_line: str | None = None
+    turn_street_check_through: bool = False
+    _flop_had_street_bet: bool = False
+    _flop_street_bets_cleared: bool = False
+    _flop_baseline_pot: float | None = None
+    _turn_had_street_bet: bool = False
+    hero_turn_wager_line: str | None = None
+    _turn_hero_bet_peak: float = 0.0
+    _turn_villain_bet_peak: float = 0.0
+    _turn_hero_faced_raise: bool = False
     hero_bb_limped_pot: bool = False
+    hero_bb_this_hand: bool = False
     _bb_limped_pot_pending: bool = False
     hand_pnl_stack_open: float | None = None
     hand_pnl_stack_last: float | None = None
@@ -82,7 +93,17 @@ class HandTracker:
             ):
                 excess = stack_delta - self.hand_pnl_max_pot
                 self.hand_pnl_buy_in_chips += excess
-        return stack_delta - self.hand_pnl_buy_in_chips
+        profit = stack_delta - self.hand_pnl_buy_in_chips
+        loss = -profit
+        if (
+            profit < -0.01
+            and loss > invested + bb
+            and self.hand_pnl_max_pot > 0.01
+            and loss > self.hand_pnl_max_pot + bb
+        ):
+            # Stack fell to a new table buy-in; count only chips put in this hand.
+            return -invested if invested > 0.01 else 0.0
+        return profit
 
     def _finalize_hand_pnl_investment_board(self) -> None:
         if self.hand_pnl_invest_board is None:
@@ -117,6 +138,10 @@ class HandTracker:
         if added < 0.01:
             return 0.0
         self.hand_pnl_buy_in_chips += added
+        # After leave/reseat, stack open was still the old posted stack — anchor
+        # to pre-rebuy chips so end - open - buy_in ≈ 0 for the rebuy frame.
+        if self.hand_pnl_stack_open is not None:
+            self.hand_pnl_stack_open = float(stack_before)
         if self.hand_pnl_stack_last is not None:
             self.hand_pnl_stack_last = float(stack_after)
         return added
@@ -143,6 +168,10 @@ class HandTracker:
             self.premium_top_set_flop_line = "called"
         elif reason.startswith("premium_top_set_flop_check"):
             self.premium_top_set_flop_line = "check_check"
+        elif "bet" in reason or "raise" in reason:
+            self._flop_had_street_bet = True
+            if self.premium_top_set_flop_line is None:
+                self.premium_top_set_flop_line = "bet"
 
     def update(self, raw: HandSnapshot) -> tuple[HandSnapshot, list[HandLogEvent]]:
         events: list[HandLogEvent] = []
@@ -189,12 +218,27 @@ class HandTracker:
             if self.last_board_count < 3 <= board_count:
                 if self._bb_limped_pot_pending:
                     self.hero_bb_limped_pot = True
+                    self.hero_bb_this_hand = True
                 self._bb_limped_pot_pending = False
+                self._flop_street_bets_cleared = False
+                self._flop_baseline_pot = pot
             if self.last_board_count == 3 and board_count == 4:
                 if self.premium_top_set_flop_line is None:
-                    self.premium_top_set_flop_line = "check_check"
+                    self.premium_top_set_flop_line = (
+                        "bet" if self._flop_had_street_bet else "check_check"
+                    )
+                self._turn_had_street_bet = False
+                self.turn_street_check_through = False
+                self.hero_turn_wager_line = None
+                self._turn_hero_bet_peak = 0.0
+                self._turn_villain_bet_peak = 0.0
+                self._turn_hero_faced_raise = False
+            if self.last_board_count == 4 and board_count == 5:
+                self.turn_street_check_through = not self._turn_had_street_bet
+                self.hero_turn_wager_line = self._classify_hero_turn_wager_line()
             self.last_hero_checked = False
             self.last_opponent_checked = False
+            self.hero_checked_this_street = False
             events.append(
                 HandLogEvent(
                     event="board_cards_changed",
@@ -208,6 +252,7 @@ class HandTracker:
                 )
             )
         elif street != self.last_street:
+            self.hero_checked_this_street = False
             events.append(
                 HandLogEvent(
                     event="street_changed",
@@ -300,6 +345,51 @@ class HandTracker:
         )
         self._track_hero_hand_pnl_stack(raw)
 
+        if street == "flop":
+            occupied_bets = [
+                (s.street_bet or 0.0) for s in raw.seats.values() if s.occupied
+            ]
+            flop_peak = max(occupied_bets) if occupied_bets else 0.0
+            if flop_peak <= 0.05:
+                self._flop_street_bets_cleared = True
+                if pot is not None:
+                    self._flop_baseline_pot = pot
+            leftover_preflop_bets = (
+                flop_peak > 0.05 and not self._flop_street_bets_cleared
+            )
+            pot_increased = (
+                pot is not None
+                and self._flop_baseline_pot is not None
+                and pot > self._flop_baseline_pot + 0.05
+            )
+            if flop_peak > 0.05 and (not leftover_preflop_bets or pot_increased):
+                self._flop_had_street_bet = True
+                if self.premium_top_set_flop_line is None:
+                    self.premium_top_set_flop_line = "bet"
+
+        if street == "turn":
+            occupied_bets = [
+                (s.street_bet or 0.0) for s in raw.seats.values() if s.occupied
+            ]
+            turn_peak = max(occupied_bets) if occupied_bets else 0.0
+            if turn_peak > 0.05:
+                self._turn_had_street_bet = True
+            hero_peak = hero_bet or 0.0
+            villain_peak = 0.0
+            for s in raw.seats.values():
+                if s.is_hero or not s.occupied:
+                    continue
+                villain_peak = max(villain_peak, s.street_bet or 0.0)
+            self._turn_hero_bet_peak = max(self._turn_hero_bet_peak, hero_peak)
+            self._turn_villain_bet_peak = max(self._turn_villain_bet_peak, villain_peak)
+            if (
+                self._turn_hero_bet_peak > 0.05
+                and villain_peak > self._turn_hero_bet_peak + 0.05
+            ):
+                self._turn_hero_faced_raise = True
+
+        if raw.hero_checked:
+            self.hero_checked_this_street = True
         if raw.hero_checked and not self.last_hero_checked:
             events.append(
                 HandLogEvent(
@@ -341,6 +431,18 @@ class HandTracker:
             events.extend(seat_events)
             self._update_preflop_raiser(seat_events, street=street)
 
+        if street == "preflop":
+            from src.poker.position_8max import (
+                TableLayout8,
+                hero_is_big_blind_preflop,
+                infer_button_from_blinds,
+            )
+
+            btn = infer_button_from_blinds(raw)
+            layout = TableLayout8(button_anchor=btn) if btn is not None else None
+            if hero_is_big_blind_preflop(raw, layout):
+                self.hero_bb_this_hand = True
+            self._refresh_bb_limped_pending(raw)
         stable = HandSnapshot(
             street=street,
             board_card_count=board_count,
@@ -360,6 +462,7 @@ class HandTracker:
             opponent_folded=raw.opponent_folded,
             hero_checked=raw.hero_checked,
             opponent_checked=raw.opponent_checked,
+            hero_checked_this_street=self.hero_checked_this_street or raw.hero_checked,
             board_cards=board_cards,
             hero_hole_cards=hero_hole_cards,
             opponent_hole_cards=opponent_hole_cards,
@@ -368,14 +471,16 @@ class HandTracker:
             acting_seat_anchor=raw.acting_seat_anchor,
             preflop_raiser_anchor=self.preflop_raiser_anchor,
             premium_top_set_flop_line=self.premium_top_set_flop_line,
+            turn_street_check_through=self.turn_street_check_through,
+            hero_turn_wager_line=self.hero_turn_wager_line,
             hero_bb_limped_pot=self.hero_bb_limped_pot,
+            hero_saw_flop=self.hero_saw_flop,
+            hero_defended_as_bb=self.hero_bb_this_hand or self.hero_bb_limped_pot,
             showdown_payout_visible=raw.showdown_payout_visible,
             showdown_winner_anchor=raw.showdown_winner_anchor,
             showdown_pot_award=raw.showdown_pot_award,
             confidence=dict(raw.confidence),
         )
-        if street == "preflop":
-            self._refresh_bb_limped_pending(stable)
         log_events = self.action_log.ingest(stable, events)
         events.extend(log_events)
         for ev in log_events:
@@ -385,8 +490,10 @@ class HandTracker:
 
     def _refresh_bb_limped_pending(self, snap: HandSnapshot) -> None:
         from src.poker.position_8max import (
-            hero_position_8max_with_fallback,
+            TableLayout8,
+            hero_is_big_blind_preflop,
             infer_bb_size,
+            infer_button_from_blinds,
             villain_limped_to_bb,
             voluntary_raise_present,
         )
@@ -394,7 +501,9 @@ class HandTracker:
         bb = infer_bb_size(snap)
         if bb <= 0:
             return
-        pos = hero_position_8max_with_fallback(snap, layout=None)
+        btn = infer_button_from_blinds(snap)
+        layout = TableLayout8(button_anchor=btn) if btn is not None else None
+        pos = "BB" if hero_is_big_blind_preflop(snap, layout) else None
         if pos != "BB":
             self._bb_limped_pot_pending = False
             return
@@ -709,15 +818,35 @@ class HandTracker:
             )
         ]
 
+    def _classify_hero_turn_wager_line(self) -> str:
+        if self._turn_hero_bet_peak > 0.05 and self._turn_hero_faced_raise:
+            return "bet_raised_called"
+        if self._turn_hero_bet_peak > 0.05:
+            return "bet_called"
+        if self._turn_villain_bet_peak > 0.05:
+            return "called"
+        return "check"
+
     def _reset_hand_trackers(self, *, seed_blinds: bool = False) -> None:
         self.preflop_raiser_anchor = None
         self.premium_top_set_flop_line = None
+        self.turn_street_check_through = False
+        self._flop_had_street_bet = False
+        self._flop_street_bets_cleared = False
+        self._flop_baseline_pot = None
+        self._turn_had_street_bet = False
+        self.hero_turn_wager_line = None
+        self._turn_hero_bet_peak = 0.0
+        self._turn_villain_bet_peak = 0.0
+        self._turn_hero_faced_raise = False
         self.hero_bb_limped_pot = False
+        self.hero_bb_this_hand = False
         self._bb_limped_pot_pending = False
         self.last_hero_folded = False
         self.last_opponent_folded = False
         self.last_hero_checked = False
         self.last_opponent_checked = False
+        self.hero_checked_this_street = False
         self.last_hero_street_bet = None
         self.hand_pnl_stack_open = None
         self.hand_pnl_stack_last = None
@@ -747,6 +876,7 @@ class HandTracker:
         self.last_opponent_folded = False
         self.last_hero_checked = False
         self.last_opponent_checked = False
+        self.hero_checked_this_street = False
         self.hand_number = 0
         self._hand_open = False
         self._last_dealt_hole_key = None

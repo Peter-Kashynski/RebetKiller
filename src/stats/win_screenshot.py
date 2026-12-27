@@ -84,6 +84,19 @@ def dashboard_showdown_capture_ready(snap: HandSnapshot) -> bool:
     return True
 
 
+def observer_showdown_capture_ready(snap: HandSnapshot) -> bool:
+    """Showdown frame even if hero folded: full board, cards or payout visible."""
+    if not _board_fully_dealt(snap):
+        return False
+    if _betting_still_active(snap):
+        return False
+    if dashboard_showdown_capture_ready(snap):
+        return True
+    if rebet_payout_frame_ready(snap):
+        return True
+    return _seats_showing_hole_cards(snap) >= 2
+
+
 def hand_reached_showdown(snap: HandSnapshot) -> bool:
     """Hero did not fold and the hand finished to showdown (river complete).
 
@@ -160,16 +173,51 @@ def table_showdown_frame_ready(snap: HandSnapshot) -> bool:
     return _showdown_cards_visible(snap)
 
 
+def _looks_like_next_hand_preflop(snap: HandSnapshot) -> bool:
+    """Cleared board + new deal — not the settled pot we want in the gallery."""
+    if rebet_hand_settled(snap):
+        return False
+    if snap.board_card_count >= 3 or len(snap.board_cards) >= 3:
+        return False
+    return snap.street == "preflop"
+
+
+def big_win_screenshot_frame_ready(snap: HandSnapshot) -> bool:
+    if _looks_like_next_hand_preflop(snap):
+        return False
+    if not _board_fully_dealt(snap):
+        return False
+    if rebet_payout_frame_ready(snap):
+        return True
+    if dashboard_showdown_capture_ready(snap):
+        return True
+    return hand_reached_showdown(snap) and table_showdown_frame_ready(snap)
+
+
+def _buffer_frame_score(snap: HandSnapshot) -> int:
+    if rebet_payout_frame_ready(snap):
+        return 3
+    if dashboard_showdown_capture_ready(snap):
+        return 2
+    if hand_reached_showdown(snap) and showdown_frame_ready(snap):
+        return 1
+    return 0
+
+
 @dataclass
 class ShowdownShotBuffer:
     hand_number: int | None = None
     relative_path: str | None = None
     showdown_test_frame: bool = False
+    frame_score: int = 0
+    ready_since: float | None = None
 
     def clear(self) -> None:
         self.hand_number = None
         self.relative_path = None
         self.showdown_test_frame = False
+        self.frame_score = 0
+        self.ready_since = None
 
     def pending_for_hand(
         self, hand_number: int | None, *, showdown_test_only: bool = False
@@ -202,22 +250,35 @@ def buffer_showdown_screenshot(
     log_path: Path | None,
     observer_showdown: bool = False,
 ) -> None:
-    """First good showdown frame this hand — saved for hand_end P&L / dashboard."""
-    if hand_number <= 0 or buf.hand_number == hand_number:
+    """Best showdown / payout frame this hand — used at hand_end (before UI clears)."""
+    if hand_number <= 0:
         return
-    test_ready = dashboard_showdown_capture_ready(snap)
+    if _looks_like_next_hand_preflop(snap) and not rebet_payout_frame_ready(snap):
+        return
+    test_ready = (
+        observer_showdown_capture_ready(snap)
+        if observer_showdown
+        else dashboard_showdown_capture_ready(snap)
+    )
     if observer_showdown:
-        ready = test_ready
+        score = 2 if test_ready else 0
         test_frame = test_ready
     else:
         test_frame = test_ready
-        ready = test_ready or (
-            rebet_payout_frame_ready(snap)
-            and river_showdown_both_hands_visible(snap)
-        )
-        if not ready:
-            ready = hand_reached_showdown(snap) and showdown_frame_ready(snap)
-    if not ready:
+        score = _buffer_frame_score(snap)
+    if score <= 0:
+        return
+    if buf.hand_number != hand_number:
+        buf.clear()
+        buf.hand_number = hand_number
+    if buf.ready_since is None:
+        buf.ready_since = time.monotonic()
+    # ReBet often shows WINNER while the river is still face-down.
+    if time.monotonic() - buf.ready_since < BIG_WIN_SCREENSHOT_SETTLE_S:
+        return
+    if not _board_fully_dealt(snap):
+        return
+    if score <= buf.frame_score:
         return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     path = capture_win_screenshot(
@@ -225,12 +286,13 @@ def buffer_showdown_screenshot(
         log_path=log_path,
         hand_number=hand_number,
         ts=ts,
-        delay_s=SHOWDOWN_EARLY_DELAY_S,
+        delay_s=0,
     )
     if path:
         buf.hand_number = hand_number
         buf.relative_path = path
         buf.showdown_test_frame = test_frame
+        buf.frame_score = score
 
 
 def _safe_slug(text: str) -> str:
@@ -244,7 +306,7 @@ def capture_big_win_screenshot(
     hand_number: int | None,
     ts: str,
 ) -> str | None:
-    """Wait for river face-up, then PNG — not the early showdown buffer."""
+    """Wait for the river to flip, then capture. Skip if the next deal is already out."""
     from src.dom.snapshot_from_dom import snapshot_from_dom
 
     if BIG_WIN_SCREENSHOT_SETTLE_S > 0:
@@ -253,7 +315,9 @@ def capture_big_win_screenshot(
         dom = reader.read()
         if dom:
             snap = snapshot_from_dom(dom)
-            if len(snap.board_cards) >= 5:
+            if _looks_like_next_hand_preflop(snap):
+                return None
+            if big_win_screenshot_frame_ready(snap):
                 return capture_win_screenshot(
                     reader,
                     log_path=log_path,
@@ -263,13 +327,7 @@ def capture_big_win_screenshot(
                 )
         if BIG_WIN_BOARD_POLL_INTERVAL_S > 0:
             time.sleep(BIG_WIN_BOARD_POLL_INTERVAL_S)
-    return capture_win_screenshot(
-        reader,
-        log_path=log_path,
-        hand_number=hand_number,
-        ts=ts,
-        delay_s=0,
-    )
+    return None
 
 
 def capture_win_screenshot(

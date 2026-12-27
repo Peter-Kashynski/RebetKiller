@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 from src.stats.profit_canvas import (
     default_profit_canvas_path,
-    update_canvas_embed,
+    refresh_strategy_profitability_canvas,
     write_dashboard_json,
 )
 from src.stats.strategy_pnl import (
@@ -39,14 +39,6 @@ def _print_report(report) -> None:
             f"{name:16}  hands={row.hands:4}  "
             f"Σ={row.profit_bb:+.2f} bb  bb/100={bb100_s}"
         )
-
-
-def update_canvas(canvas_path: Path, report, *, quiet: bool = False) -> None:
-    if update_canvas_embed(canvas_path, report, quiet=quiet):
-        if not quiet:
-            print(f"Updated canvas data: {canvas_path.resolve()}")
-    elif not quiet:
-        print(f"Canvas not updated: {canvas_path}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -132,7 +124,13 @@ def main(argv: list[str] | None = None) -> int:
     write_dashboard_json(report, write_sidecar=True)
 
     if args.update_canvas:
-        update_canvas(args.canvas, report, quiet=not args.verbose)
+        if refresh_strategy_profitability_canvas(
+            report, canvas_path=args.canvas, quiet=not args.verbose
+        ):
+            if args.verbose:
+                print(f"Updated canvas: {args.canvas.resolve()}")
+        elif args.verbose:
+            print(f"Canvas not updated: {args.canvas}", file=sys.stderr)
 
     return 0
 

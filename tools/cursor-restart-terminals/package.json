@@ -1,8 +1,8 @@
 {
   "name": "rebetkiller-restart-terminals",
   "displayName": "RebetKiller Restart Terminals",
-  "description": "Runs rc.ps1, rb.ps1, and rp.ps1 in the Chrome, Brave, and BravePrivate terminals.",
-  "version": "0.0.1",
+  "description": "Runs rc.ps1, rb.ps1, rp.ps1, rv.ps1, and re.ps1 in the Chrome, Brave, BravePrivate, Vivaldi, and Edge terminals.",
+  "version": "0.0.2",
   "publisher": "rebetkiller",
   "engines": {
     "vscode": "^1.80.0"

@@ -193,6 +193,99 @@ def villain_limped_to_bb(snapshot: HandSnapshot, *, bb_size: float) -> bool:
     return count_limpers(snapshot, bb_size=bb_size) >= 1
 
 
+def hero_street_bet_amount(snapshot: HandSnapshot) -> float:
+    hero_seat = next((s for s in snapshot.seats.values() if s.is_hero), None)
+    if hero_seat is not None and hero_seat.street_bet is not None:
+        return hero_seat.street_bet
+    return snapshot.hero_street_bet or 0.0
+
+
+def _unraised_sb_bb_ladder_visible(snapshot: HandSnapshot) -> bool:
+    posts = [
+        round(s.street_bet or 0.0, 2)
+        for s in snapshot.seats.values()
+        if s.occupied and (s.street_bet or 0.0) > 0.05
+    ]
+    if len(posts) < 2:
+        return False
+    uniq = sorted(set(posts))
+    sb_amt, bb_amt = uniq[0], uniq[1]
+    if abs(bb_amt - sb_amt * 2.0) > 0.05:
+        return False
+    if max(posts) > bb_amt + 0.05:
+        return False
+    return posts.count(sb_amt) == 1
+
+
+def _hero_unacted_bb_from_posts(snapshot: HandSnapshot) -> bool:
+    """
+    Hero still sits at the BB post while no other live seat is also at that size.
+    After a raise, limpers/SB have either matched, folded, or still leave BB behind.
+    """
+    hb = hero_street_bet_amount(snapshot)
+    if hb <= 0.05:
+        return False
+    live_at_hb = 0
+    posted_half = 0
+    live_at_double = 0
+    live_at_max = 0
+    max_live_villain = 0.0
+    live_villain_bets: list[float] = []
+    for s in snapshot.seats.values():
+        if not s.occupied:
+            continue
+        b = s.street_bet or 0.0
+        if abs(b - hb * 0.5) <= 0.03:
+            posted_half += 1
+        if s.is_hero or s.folded:
+            continue
+        live_villain_bets.append(b)
+        max_live_villain = max(max_live_villain, b)
+        if abs(b - hb) <= 0.03:
+            live_at_hb += 1
+        if abs(b - hb * 2.0) <= 0.05:
+            live_at_double += 1
+    if live_at_hb > 0:
+        return False
+    for b in live_villain_bets:
+        if abs(b - max_live_villain) <= 0.03:
+            live_at_max += 1
+        if abs(b - hb * 2.0) <= 0.05 and b + 0.03 < max_live_villain:
+            return False
+    # Unique SB at half hero's post: hero put in the big blind.
+    if posted_half == 1:
+        return True
+    # SB gone: BB vs a min-open with callers, all sitting at 2× the BB.
+    if (
+        max_live_villain > hb + 0.03
+        and live_at_double >= 2
+        and live_at_max == live_at_double
+    ):
+        return True
+    return False
+
+
+def hero_is_big_blind_preflop(
+    snapshot: HandSnapshot,
+    layout: TableLayout8 | None = None,
+) -> bool:
+    if snapshot.street != "preflop":
+        return bool(snapshot.hero_defended_as_bb)
+    if snapshot.hero_defended_as_bb:
+        return True
+    pos = hero_position_8max(snapshot, layout)
+    if pos == "BB":
+        return True
+    # Trust a non-BB seat label only while the unraised SB/BB ladder is visible.
+    if pos is not None and _unraised_sb_bb_ladder_visible(snapshot):
+        return False
+    if _hero_unacted_bb_from_posts(snapshot):
+        return True
+    if pos is not None:
+        return False
+    return hero_position_8max_with_fallback(snapshot, layout) == "BB"
+
+
 def hero_position_8max_with_fallback(
     snapshot: HandSnapshot,
     layout: TableLayout8 | None,
@@ -369,6 +462,8 @@ def infer_bb_size(snapshot: HandSnapshot) -> float:
     )
     if not bets:
         return 1.0
+    # BB still sitting on the blind: that post is the BB, even if SB folded
+    # and a 2bb min-open looks like a 0.5/1.0 blind ladder.
     if len(bets) == 1:
         return bets[0]
 

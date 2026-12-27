@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from src.decision.action import Action, ActionKind
 from src.decision.pair_strategy import _can_bet, _can_check, _can_raise, _facing_bet
+from src.decision.chart_preflop import _load_table_layout, _open_raise, is_preflop_spot
 from src.decision.simple_preflop import _simple_three_bet, decide_simple_8max_preflop
 from src.poker.board_texture import (
     board_double_paired,
@@ -24,12 +25,20 @@ from src.poker.hand_eval import (
     has_front_door_flush_draw,
     double_paired_nut_boat_bet_pct,
     has_full_house_or_better,
+    board_quads_chop_river,
+    board_trips_rank,
+    hero_has_quads_on_trips_board,
+    trips_board_boat_invulnerable,
+    trips_board_boat_tier,
     hero_weak_one_card_board_trips,
+    hero_strong_one_card_board_trips,
     has_made_flush,
     has_made_straight,
     river_boat_outs,
     speculative_combo_draw_outs,
     has_set_on_board,
+    hero_one_card_board_trips,
+    hero_pocket_overpair,
     hero_flush_blocker_tier,
     hero_pair_rank,
     hero_suited_suit,
@@ -40,17 +49,25 @@ from src.poker.hand_eval import (
 )
 from src.poker.hole_cards import hole_cards_key
 from src.poker.position_8max import (
+    count_limpers,
     facing_3bet_after_hero_open,
+    hero_is_big_blind_preflop,
+    hero_position_8max_with_fallback,
+    hero_street_bet_amount,
     infer_bb_size,
     preflop_facing_4bet_plus,
     preflop_open_bet_size,
+    preflop_raise_tiers,
     voluntary_raise_present,
 )
+from src.strategy.sizing import SIMPLE_FOUR_BET_PLUS_POT_PERCENT
 from src.strategy.simple_preflop_ranges import SIMPLE_HUGE_OPEN_MIN_BB
 from src.poker.range_build import pairs_at_least
 from src.state.hand_state import HandSnapshot
 from src.strategy.pairs_ak_ranges import (
     AK_HANDS,
+    AQO_HANDS,
+    PREMIUM_PAIRS,
     SHORT_JAM_MAX_COMMIT_MULTIPLIER,
     SHORT_JAM_PREFLOP_CALL,
     SMALL_PAIR_CALL_MULTIPLIER,
@@ -58,6 +75,8 @@ from src.strategy.pairs_ak_ranges import (
     SPEC_DRAW_ODDS_STRICTNESS,
     HandBucket,
     classify_hand,
+    bb_min_open_call_shape,
+    sb_limped_complete_call_shape,
 )
 
 
@@ -166,7 +185,8 @@ def scary_turn_boat_call_ok(snapshot: HandSnapshot) -> bool:
 
 
 def _street_bet_total(snapshot: HandSnapshot) -> float:
-    return max((s.street_bet or 0.0) for s in snapshot.seats.values() if s.occupied)
+    bets = [(s.street_bet or 0.0) for s in snapshot.seats.values() if s.occupied]
+    return max(bets) if bets else 0.0
 
 
 def _bet_lte_quarter_pot(snapshot: HandSnapshot) -> bool:
@@ -191,6 +211,22 @@ def _bet_lte_third_pot(snapshot: HandSnapshot) -> bool:
     if pot <= 0:
         return to_call <= 0.01
     return to_call <= pot / 3.0 + 0.05
+
+
+def _bet_lte_33_pot(snapshot: HandSnapshot) -> bool:
+    to_call = snapshot.to_call or 0.0
+    pot = _pot(snapshot)
+    if pot <= 0:
+        return to_call <= 0.01
+    return to_call <= pot * 0.33 + 0.05
+
+
+def _raise_lte_multiple(snapshot: HandSnapshot, multiple: float) -> bool:
+    hero_bet = snapshot.hero_street_bet or 0.0
+    villain = _villain_max_street_bet(snapshot)
+    if hero_bet <= 0.05:
+        return False
+    return villain <= hero_bet * multiple + 0.05
 
 
 def _bet_lt_full_pot(snapshot: HandSnapshot) -> bool:
@@ -273,13 +309,25 @@ def _spec_call_all_in(snapshot: HandSnapshot, reason: str) -> Action:
     return Action(ActionKind.CALL, reason)
 
 
-def _spec_k_small_raise_over_hero_bet(snapshot: HandSnapshot) -> bool:
-    """True when villain's total street wager is ≤1.25× hero's (e.g. 100 vs 125 call)."""
+def _trivial_raise_over_hero_bet(snapshot: HandSnapshot) -> bool:
+    """Villain re-raise/shove is only slightly above hero's wager (e.g. bet 10, jam 11)."""
     hb = snapshot.hero_street_bet or 0.0
     if hb <= 0.05:
         return False
     vmax = _villain_max_street_bet(snapshot)
     return vmax <= 1.25 * hb + 0.05
+
+
+def _spec_k_small_raise_over_hero_bet(snapshot: HandSnapshot) -> bool:
+    return _trivial_raise_over_hero_bet(snapshot)
+
+
+def _call_if_trivial_reraise_over_hero_bet(
+    snapshot: HandSnapshot, *, prefix: str
+) -> Action | None:
+    if _facing_bet(snapshot) and _trivial_raise_over_hero_bet(snapshot):
+        return _spec_call_all_in(snapshot, f"{prefix}_call_trivial_raise")
+    return None
 
 
 def _spec_k_facing_raise_over_hero(snapshot: HandSnapshot, *, prefix: str) -> Action:
@@ -456,15 +504,52 @@ def _value_line_action(
     return Action(ActionKind.FOLD, f"{prefix}_fold")
 
 
+def _villain_total_lte_2p5x_hero_street_bet(snapshot: HandSnapshot) -> bool:
+    hb = snapshot.hero_street_bet or 0.0
+    if hb <= 0.05:
+        return False
+    return _villain_max_street_bet(snapshot) <= 2.5 * hb + 0.05
+
+
+def _two_pair_turn_checked_river_line(snapshot: HandSnapshot) -> Action:
+    """River after turn check-check on clean board: lead half-pot; capped calls vs raises."""
+    prefix = "two_pair_tcr"
+    if _facing_bet(snapshot):
+        hb = snapshot.hero_street_bet or 0.0
+        if hb > 0.05 and _facing_villain_raise_over_hero(snapshot):
+            if _villain_total_lte_2p5x_hero_street_bet(snapshot):
+                return Action(ActionKind.CALL, f"{prefix}_call_xr")
+            return Action(ActionKind.FOLD, f"{prefix}_fold_xr_big")
+        if _bet_lte_75_pot(snapshot):
+            return Action(ActionKind.CALL, f"{prefix}_call_vs_raise")
+        return Action(ActionKind.FOLD, f"{prefix}_fold_vs_raise_big")
+    if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+        return _bet_or_check(snapshot, 50, f"{prefix}_river_bet_half")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"{prefix}_check")
+    return Action(ActionKind.FOLD, f"{prefix}_fold")
+
+
 def _two_pair_passive_line(snapshot: HandSnapshot) -> Action:
-    """Check/call ≤half pot; fold to bigger bets or reraises; river half-pot if last to act."""
+    """Check/call ≤half pot; river after a check calls ≤75% on unpaired boards."""
     prefix = "two_pair"
     if _facing_villain_raise_over_hero(snapshot):
+        trivial = _call_if_trivial_reraise_over_hero_bet(snapshot, prefix=prefix)
+        if trivial is not None:
+            return trivial
         return Action(ActionKind.FOLD, f"{prefix}_fold_reraise")
     if _facing_bet(snapshot):
         hero_lead = snapshot.hero_street_bet or 0.0
         if snapshot.street == "river" and hero_lead > 0.05:
             return Action(ActionKind.FOLD, f"{prefix}_river_fold_vs_xr")
+        if (
+            snapshot.street == "river"
+            and hero_lead <= 0.05
+            and not board_has_paired_rank(snapshot.board_cards)
+        ):
+            if _bet_lte_75_pot(snapshot):
+                return Action(ActionKind.CALL, f"{prefix}_river_check_call_75")
+            return Action(ActionKind.FOLD, f"{prefix}_river_check_fold_over_75")
         if _bet_lte_half_pot(snapshot):
             return Action(ActionKind.CALL, f"{prefix}_call_half")
         return Action(ActionKind.FOLD, f"{prefix}_fold_over_half")
@@ -497,10 +582,179 @@ def _decide_weak_board_trips(snapshot: HandSnapshot) -> Action | None:
     return Action(ActionKind.CHECK, "weak_trips_check_heuristic")
 
 
+def _decide_strong_board_trips(snapshot: HandSnapshot) -> Action | None:
+    """Nut / second-nut one-card board trips — value-raise vs bets, half-pot leads."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if not hero_strong_one_card_board_trips(hole_cards=hole, board_cards=board):
+        return None
+    if _facing_villain_raise_over_hero(snapshot):
+        return _raise_or_call(snapshot, 100, "strong_trips_xr")
+    if _facing_bet(snapshot):
+        return _raise_or_call(snapshot, 50, "strong_trips_raise_vs_bet")
+    if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+        return _bet_or_check(snapshot, 50, "strong_trips_lead_half")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "strong_trips_check")
+    return Action(ActionKind.FOLD, "strong_trips_fold")
+
+
+def _never_fold_action(snapshot: HandSnapshot, pct: int, reason: str) -> Action:
+    if _facing_bet(snapshot):
+        return _raise_or_call(snapshot, pct, reason)
+    if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+        return _bet_or_check(snapshot, pct, reason)
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"{reason}_check")
+    return Action(ActionKind.CALL, f"{reason}_call")
+
+
+def _decide_board_quads_chop(snapshot: HandSnapshot) -> Action | None:
+    """River board is the nuts for everyone: bet/raise pot, never fold."""
+    if snapshot.street != "river":
+        return None
+    if not board_quads_chop_river(snapshot.board_cards):
+        return None
+    return _never_fold_action(snapshot, 100, "board_quads_chop")
+
+
+def _trips_call_or_fold(
+    snapshot: HandSnapshot, *, call_ok: bool, call_reason: str, fold_reason: str
+) -> Action:
+    if call_ok:
+        return Action(ActionKind.CALL, call_reason)
+    return Action(ActionKind.FOLD, fold_reason)
+
+
+def _decide_turn_trips_boat(snapshot: HandSnapshot, *, invulnerable: bool) -> Action:
+    if _facing_villain_raise_over_hero(snapshot):
+        if invulnerable and _raise_lte_multiple(snapshot, 3.0):
+            return Action(ActionKind.CALL, "trips_top_boat_turn_call_raise_3x")
+        return Action(ActionKind.FOLD, "trips_boat_turn_fold_raise")
+    if _facing_bet(snapshot):
+        return _trips_call_or_fold(
+            snapshot,
+            call_ok=_bet_lte_full_pot(snapshot),
+            call_reason="trips_boat_turn_call_pot",
+            fold_reason="trips_boat_turn_fold_overbet",
+        )
+    if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot) or _can_check(snapshot):
+        if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+            return _bet_or_check(snapshot, 50, "trips_boat_turn_bet_half")
+        return Action(ActionKind.CHECK, "trips_boat_turn_check")
+    return Action(ActionKind.CHECK, "trips_boat_turn_check_heuristic")
+
+
+def _decide_river_second_boat(snapshot: HandSnapshot, *, rivered: bool) -> Action:
+    if _facing_villain_raise_over_hero(snapshot) or _street_has_bet_then_raise(snapshot):
+        return Action(ActionKind.FOLD, "trips_second_boat_fold_raise")
+    if _facing_bet(snapshot):
+        if rivered:
+            return _trips_call_or_fold(
+                snapshot,
+                call_ok=_bet_lte_half_pot(snapshot),
+                call_reason="trips_second_boat_rivered_call_half",
+                fold_reason="trips_second_boat_rivered_fold_big",
+            )
+        return _trips_call_or_fold(
+            snapshot,
+            call_ok=_bet_lte_33_pot(snapshot),
+            call_reason="trips_second_boat_call_33",
+            fold_reason="trips_second_boat_fold_big",
+        )
+    if rivered:
+        if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+            return _bet_or_check(snapshot, 50, "trips_second_boat_rivered_bet_half")
+        return Action(ActionKind.CHECK, "trips_second_boat_rivered_check")
+    if _hero_last_to_act(snapshot) and (
+        _can_bet(snapshot) or _opponent_checked_to_hero(snapshot)
+    ):
+        return _bet_or_check(snapshot, 33, "trips_second_boat_last_bet_33")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "trips_second_boat_check")
+    return Action(ActionKind.CHECK, "trips_second_boat_check_heuristic")
+
+
+def _decide_river_top_boat(snapshot: HandSnapshot) -> Action:
+    line = snapshot.hero_turn_wager_line
+    if _facing_villain_raise_over_hero(snapshot):
+        if line == "bet_called" and _raise_lte_multiple(snapshot, 3.5):
+            return Action(ActionKind.CALL, "trips_top_boat_river_call_raise_35x")
+        if line == "bet_raised_called" and _bet_lte_full_pot(snapshot):
+            return Action(ActionKind.CALL, "trips_top_boat_river_call_after_turn_xr")
+        if _bet_lte_full_pot(snapshot) and line in (None, "called", "check"):
+            return Action(ActionKind.CALL, "trips_top_boat_river_call_raise_pot")
+        return Action(ActionKind.FOLD, "trips_top_boat_river_fold_raise")
+    if _facing_bet(snapshot):
+        return _trips_call_or_fold(
+            snapshot,
+            call_ok=_bet_lte_full_pot(snapshot),
+            call_reason="trips_top_boat_river_call_pot",
+            fold_reason="trips_top_boat_river_fold_overbet",
+        )
+    if line == "bet_called" or line is None or snapshot.turn_street_check_through:
+        if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+            return _bet_or_check(snapshot, 50, "trips_top_boat_river_bet_half")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "trips_top_boat_river_check")
+    if _can_bet(snapshot):
+        return _bet_or_check(snapshot, 50, "trips_top_boat_river_bet_half")
+    return Action(ActionKind.CHECK, "trips_top_boat_river_check_heuristic")
+
+
+def _decide_trips_on_board(snapshot: HandSnapshot) -> Action | None:
+    """Turn/river lines when the board itself has trips."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if board_trips_rank(board) is None:
+        return None
+    if snapshot.street not in ("turn", "river"):
+        return None
+
+    if hero_has_quads_on_trips_board(hole_cards=hole, board_cards=board):
+        return _never_fold_action(snapshot, 50, "trips_board_quads")
+
+    tier = trips_board_boat_tier(hole_cards=hole, board_cards=board)
+    if snapshot.street == "turn":
+        if tier is None:
+            if _facing_bet(snapshot):
+                return Action(ActionKind.FOLD, "trips_board_air_fold")
+            if _can_check(snapshot):
+                return Action(ActionKind.CHECK, "trips_board_air_check")
+            return Action(ActionKind.FOLD, "trips_board_air_fold")
+        return _decide_turn_trips_boat(
+            snapshot,
+            invulnerable=trips_board_boat_invulnerable(
+                hole_cards=hole, board_cards=board
+            ),
+        )
+
+    turn_board = board[:4]
+    had_boat_on_turn = (
+        trips_board_boat_tier(hole_cards=hole, board_cards=turn_board) is not None
+    )
+    if tier == "top":
+        return _decide_river_top_boat(snapshot)
+    if tier in ("second", "worse"):
+        return _decide_river_second_boat(snapshot, rivered=not had_boat_on_turn)
+    if _facing_bet(snapshot):
+        return Action(ActionKind.FOLD, "trips_board_air_fold")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "trips_board_air_check")
+    return Action(ActionKind.FOLD, "trips_board_air_fold")
+
+
 def _decide_board_trips_and_dp_boat(snapshot: HandSnapshot) -> Action | None:
+    chop = _decide_board_quads_chop(snapshot)
+    if chop is not None:
+        return chop
+    trips_board = _decide_trips_on_board(snapshot)
+    if trips_board is not None:
+        return trips_board
     wt = _decide_weak_board_trips(snapshot)
     if wt is not None:
         return wt
+    st = _decide_strong_board_trips(snapshot)
+    if st is not None:
+        return st
     return _decide_double_paired_nut_boat(snapshot)
 
 
@@ -553,6 +807,31 @@ def _decide_hero_two_pair(snapshot: HandSnapshot) -> Action | None:
             prefix="two_pair_scary",
             turn_set_boat_odds=snapshot.street == "turn",
         )
+    if _limped_flop_checked_to_hero(snapshot):
+        return _bet_or_check(
+            snapshot,
+            _LIMPED_FLOP_TWO_PAIR_PLUS_LEAD_PCT,
+            "two_pair_flop_limped_bet",
+        )
+    if (
+        snapshot.street == "river"
+        and snapshot.turn_street_check_through
+        and not paired
+        and not scary
+    ):
+        return _two_pair_turn_checked_river_line(snapshot)
+    # River check, then a bet: call ≤75% pot, fold to bigger.
+    if (
+        snapshot.street == "river"
+        and not paired
+        and not scary
+        and _facing_bet(snapshot)
+        and (snapshot.hero_street_bet or 0.0) <= 0.05
+        and (snapshot.hero_checked or not strong_two)
+    ):
+        if _bet_lte_75_pot(snapshot):
+            return Action(ActionKind.CALL, "two_pair_river_check_call_75")
+        return Action(ActionKind.FOLD, "two_pair_river_check_fold_over_75")
     # Weak two pair (e.g. middle+bottom) — passive half-pot line.
     if not strong_two:
         return _two_pair_passive_line(snapshot)
@@ -580,10 +859,12 @@ def _small_pair_set_flop(
 
     if facing:
         return _raise_or_call(snapshot, 50, "set_flop_raise_vs_bet")
-    if _limped_preflop_pot(snapshot) and (
-        _can_bet(snapshot) or _opponent_checked_to_hero(snapshot)
-    ):
-        return _bet_or_check(snapshot, 75, "set_flop_limped_bet")
+    if _limped_flop_checked_to_hero(snapshot):
+        return _bet_or_check(
+            snapshot,
+            _LIMPED_FLOP_TWO_PAIR_PLUS_LEAD_PCT,
+            "set_flop_limped_bet",
+        )
     if pfr_in_front and _opponent_checked_to_hero(snapshot):
         return _bet_or_check(snapshot, 50, "set_flop_bet_pfr_checked")
     if _can_check(snapshot):
@@ -643,6 +924,32 @@ def _limped_preflop_pot(snapshot: HandSnapshot) -> bool:
     return snapshot.preflop_raiser_anchor is None
 
 
+def _limped_flop_checked_through(snapshot: HandSnapshot) -> bool:
+    """Limped pot, flop had no bet (tracker marks check_check on flop→turn)."""
+    return (
+        _limped_preflop_pot(snapshot)
+        and snapshot.street == "turn"
+        and snapshot.premium_top_set_flop_line == "check_check"
+    )
+
+
+def _made_hand_turn_lead_pct(snapshot: HandSnapshot, *, default: int = 75) -> int:
+    if _limped_flop_checked_through(snapshot):
+        return 100
+    return default
+
+
+def _limped_flop_checked_to_hero(snapshot: HandSnapshot) -> bool:
+    if not _limped_preflop_pot(snapshot) or snapshot.street != "flop":
+        return False
+    if _facing_bet(snapshot):
+        return False
+    return _can_bet(snapshot) or _opponent_checked_to_hero(snapshot)
+
+
+_LIMPED_FLOP_TWO_PAIR_PLUS_LEAD_PCT = 100
+
+
 def _preflop_raiser_seat(snapshot: HandSnapshot):
     anchor = snapshot.preflop_raiser_anchor
     if not anchor:
@@ -684,22 +991,144 @@ def _spec_pfr_aggressing(snapshot: HandSnapshot) -> bool:
     return _spec_pfr_checked_to_hero(snapshot)
 
 
+_MINE_PAIR_OVERPAIR_TURN_PCT = 75
+_MINE_PAIR_OVERPAIR_RIVER_PCT = 50
+_MINE_PAIR_OVERPAIR_PFR_CHECK_PCT = 50
+
+
+def _mine_pair_still_overpair(snapshot: HandSnapshot) -> bool:
+    return hero_pocket_overpair(
+        hole_cards=snapshot.hero_hole_cards,
+        board_cards=snapshot.board_cards,
+    )
+
+
+def _mine_pair_demoted_from_overpair(snapshot: HandSnapshot) -> bool:
+    """Pocket pair lost overpair (board overcard); not a set."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    pr = pocket_pair_rank(hole)
+    if pr is None or has_set_on_board(hole_cards=hole, board_cards=board):
+        return False
+    if _mine_pair_still_overpair(snapshot):
+        return False
+    return board_has_overcard_to_pair(board, pr)
+
+
+def _decide_mine_pair_demoted(snapshot: HandSnapshot) -> Action:
+    """Underpair / demoted pair: check down, call flop/turn only with 12:1 set odds."""
+    prefix = "mine_pair_demoted"
+    if _facing_bet(snapshot):
+        can_hit_set = snapshot.street in ("flop", "turn") or snapshot.board_card_count in (
+            3,
+            4,
+        )
+        if can_hit_set and _preflop_implied_call_ok(
+            snapshot, multiplier=SMALL_PAIR_CALL_MULTIPLIER
+        ):
+            return Action(ActionKind.CALL, f"{prefix}_call_set_odds")
+        return Action(ActionKind.FOLD, f"{prefix}_fold_set_odds")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"{prefix}_check")
+    return Action(ActionKind.FOLD, f"{prefix}_fold")
+
+
+def _mine_pair_overpair_facing_aggression(
+    snapshot: HandSnapshot,
+    *,
+    prefix: str,
+) -> Action | None:
+    if not _facing_bet(snapshot):
+        return None
+    trivial = _call_if_trivial_reraise_over_hero_bet(snapshot, prefix=prefix)
+    if trivial is not None:
+        return trivial
+    hb = snapshot.hero_street_bet or 0.0
+    if hb > 0.05 and _facing_villain_raise_over_hero(snapshot):
+        return Action(ActionKind.FOLD, f"{prefix}_fold_reraise")
+    if snapshot.street == "flop" and hb <= 0.05:
+        return _raise_or_call(snapshot, 50, f"{prefix}_flop_raise_vs_bet")
+    return Action(ActionKind.FOLD, f"{prefix}_fold_vs_aggression")
+
+
+def _mine_pair_overpair_bet_pct(snapshot: HandSnapshot, *, pfr_checked: bool) -> int:
+    street = snapshot.street
+    if pfr_checked and not _limped_preflop_pot(snapshot):
+        return _MINE_PAIR_OVERPAIR_PFR_CHECK_PCT
+    if street == "flop":
+        return _LIMPED_FLOP_TWO_PAIR_PLUS_LEAD_PCT if _limped_preflop_pot(snapshot) else _MINE_PAIR_OVERPAIR_PFR_CHECK_PCT
+    if street == "turn":
+        return _MINE_PAIR_OVERPAIR_TURN_PCT
+    if street == "river":
+        return _MINE_PAIR_OVERPAIR_RIVER_PCT
+    return _MINE_PAIR_OVERPAIR_TURN_PCT
+
+
+def _decide_mine_pair_overpair(snapshot: HandSnapshot) -> Action:
+    """22–JJ overpair (HU / MW): passive to aggression; sized leads when checked to."""
+    prefix = "mine_overpair"
+    limped = _limped_preflop_pot(snapshot)
+    pfr_checked = _spec_pfr_checked_to_hero(snapshot)
+
+    if _mine_pair_demoted_from_overpair(snapshot):
+        return _decide_mine_pair_demoted(snapshot)
+
+    facing = _mine_pair_overpair_facing_aggression(snapshot, prefix=prefix)
+    if facing is not None:
+        return facing
+
+    if snapshot.street == "flop":
+        if limped and _limped_flop_checked_to_hero(snapshot):
+            return _bet_or_check(
+                snapshot,
+                _LIMPED_FLOP_TWO_PAIR_PLUS_LEAD_PCT,
+                f"{prefix}_flop_limped_bet",
+            )
+        if not limped:
+            if pfr_checked:
+                return _bet_or_check(
+                    snapshot,
+                    _MINE_PAIR_OVERPAIR_PFR_CHECK_PCT,
+                    f"{prefix}_flop_pfr_checked_bet",
+                )
+            if _spec_check_behind_pfr(snapshot):
+                return Action(ActionKind.CHECK, f"{prefix}_flop_check_behind_pfr")
+            if _facing_bet(snapshot):
+                return _raise_or_call(snapshot, 50, f"{prefix}_flop_xr_vs_pfr_bet")
+            if _can_check(snapshot):
+                return Action(ActionKind.CHECK, f"{prefix}_flop_check_pfr")
+            return Action(ActionKind.CHECK, f"{prefix}_flop_check_heuristic")
+
+    pct = _mine_pair_overpair_bet_pct(snapshot, pfr_checked=pfr_checked)
+    if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+        return _bet_or_check(snapshot, pct, f"{prefix}_{snapshot.street}_bet")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"{prefix}_{snapshot.street}_check")
+    return Action(ActionKind.FOLD, f"{prefix}_fold")
+
+
 def _decide_small_pair_postflop(snapshot: HandSnapshot) -> Action:
     board = snapshot.board_cards
     dp = _decide_board_trips_and_dp_boat(snapshot)
     if dp is not None:
         return dp
-    if not has_set_on_board(hole_cards=snapshot.hero_hole_cards, board_cards=board):
-        if _facing_bet(snapshot):
-            return Action(ActionKind.FOLD, "small_pair_no_set_fold")
-        if _can_check(snapshot):
-            return Action(ActionKind.CHECK, "small_pair_no_set_check")
-        return Action(ActionKind.FOLD, "small_pair_no_set_fold")
+    hole = snapshot.hero_hole_cards
+    if has_set_on_board(hole_cards=hole, board_cards=board):
+        pfr_in_front = _infer_pfr_in_front(snapshot)
+        if snapshot.street == "flop":
+            return _small_pair_set_flop(snapshot, pfr_in_front=pfr_in_front)
+        return _small_pair_set_turn_river(snapshot, pfr_in_front=pfr_in_front)
 
-    pfr_in_front = _infer_pfr_in_front(snapshot)
-    if snapshot.street == "flop":
-        return _small_pair_set_flop(snapshot, pfr_in_front=pfr_in_front)
-    return _small_pair_set_turn_river(snapshot, pfr_in_front=pfr_in_front)
+    if _mine_pair_still_overpair(snapshot):
+        return _decide_mine_pair_overpair(snapshot)
+
+    if _mine_pair_demoted_from_overpair(snapshot):
+        return _decide_mine_pair_demoted(snapshot)
+
+    if _facing_bet(snapshot):
+        return Action(ActionKind.FOLD, "small_pair_no_set_fold")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "small_pair_no_set_check")
+    return Action(ActionKind.FOLD, "small_pair_no_set_fold")
 
 
 def _premium_flopped_set(snapshot: HandSnapshot) -> bool:
@@ -723,7 +1152,13 @@ def _decide_premium_overcard_set(snapshot: HandSnapshot, set_rank: int) -> Actio
         return _raise_or_call(snapshot, 100, "premium_set_oc_xr")
     if _facing_bet(snapshot):
         return _raise_or_call(snapshot, 33, "premium_set_oc_vs_bet")
-    lead = 75 if _limped_preflop_pot(snapshot) else 33
+    if _limped_flop_checked_to_hero(snapshot):
+        return _bet_or_check(
+            snapshot,
+            _LIMPED_FLOP_TWO_PAIR_PLUS_LEAD_PCT,
+            "premium_set_oc_bet",
+        )
+    lead = 33
     return _bet_or_check(snapshot, lead, "premium_set_oc_bet")
 
 
@@ -739,10 +1174,12 @@ def _decide_premium_top_set(snapshot: HandSnapshot, set_rank: int) -> Action:
     if street == "flop":
         if _facing_bet(snapshot):
             return Action(ActionKind.CALL, "premium_top_set_flop_call")
-        if _limped_preflop_pot(snapshot) and (
-            _can_bet(snapshot) or _opponent_checked_to_hero(snapshot)
-        ):
-            return _bet_or_check(snapshot, 75, "premium_top_set_flop_limped_bet")
+        if _limped_flop_checked_to_hero(snapshot):
+            return _bet_or_check(
+                snapshot,
+                _LIMPED_FLOP_TWO_PAIR_PLUS_LEAD_PCT,
+                "premium_top_set_flop_limped_bet",
+            )
         if _can_check(snapshot):
             return Action(ActionKind.CHECK, "premium_top_set_flop_check")
         return Action(ActionKind.FOLD, "premium_top_set_flop_fold")
@@ -801,6 +1238,239 @@ def _ak_value_made(snapshot: HandSnapshot) -> bool:
     return False
 
 
+def _postflop_heads_up_in_hand(snapshot: HandSnapshot) -> bool:
+    n = sum(
+        1 for s in snapshot.seats.values() if s.occupied and not s.folded
+    )
+    return n == 2
+
+
+def _flop_check_check_line(snapshot: HandSnapshot) -> bool:
+    return snapshot.premium_top_set_flop_line == "check_check"
+
+
+def _hu_street_in_position(snapshot: HandSnapshot) -> bool:
+    return snapshot.hero_to_act and _opponent_checked_to_hero(snapshot)
+
+
+def _decide_ak_hu_missed_flop(snapshot: HandSnapshot) -> Action | None:
+    """HU AK/AQo high: delay stab after flop check-check; fold to aggression."""
+    key = hole_cards_key(snapshot.hero_hole_cards)
+    if key not in AK_HANDS and key not in AQO_HANDS:
+        return None
+    if not _postflop_heads_up_in_hand(snapshot):
+        return None
+    if _ak_value_made(snapshot):
+        return None
+
+    street = snapshot.street
+
+    if street == "flop":
+        if _facing_bet(snapshot):
+            return Action(ActionKind.FOLD, "ak_hu_miss_flop_fold")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, "ak_hu_miss_flop_check")
+        return Action(ActionKind.FOLD, "ak_hu_miss_flop_fold")
+
+    if not _flop_check_check_line(snapshot):
+        return None
+
+    if _facing_bet(snapshot):
+        return Action(ActionKind.FOLD, "ak_hu_miss_fold_to_aggression")
+
+    if street == "turn":
+        if _hu_street_in_position(snapshot):
+            return _bet_or_check(snapshot, 50, "ak_hu_ip_delay_turn_bet")
+        if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+            return _bet_or_check(snapshot, 50, "ak_hu_oop_delay_turn_bet")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, "ak_hu_oop_delay_turn_check")
+        return None
+
+    if street == "river":
+        if _hu_street_in_position(snapshot):
+            return _bet_or_check(snapshot, 50, "ak_hu_ip_delay_river_bet")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, "ak_hu_oop_delay_river_check")
+        return Action(ActionKind.FOLD, "ak_hu_oop_delay_river_fold")
+
+    return None
+
+
+_RANK_K = 13
+_RANK_Q = 12
+_RANK_A = 14
+
+AQO_THREE_BET_CALL_MAX_BB = 10.0
+AQO_SHORT_VILLAIN_JAM_MAX_BB = 20.0
+
+
+def _board_has_rank(board: list[str], rank: int) -> bool:
+    return any(card_rank(c) == rank for c in board)
+
+
+def _aqo_flopped_strong_top_pair(snapshot: HandSnapshot) -> bool:
+    """Top pair A, or Q when the board has no king."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    pair_rank = hero_pair_rank(hole_cards=hole, board_cards=board)
+    if pair_rank is None:
+        return False
+    if pair_rank == _RANK_A:
+        return True
+    if pair_rank == _RANK_Q and not _board_has_rank(board, _RANK_K):
+        return True
+    return False
+
+
+def _aqo_flopped_queen_with_king_board(snapshot: HandSnapshot) -> bool:
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    pair_rank = hero_pair_rank(hole_cards=hole, board_cards=board)
+    return pair_rank == _RANK_Q and _board_has_rank(board, _RANK_K)
+
+
+def _preflop_active_players(snapshot: HandSnapshot) -> int:
+    return sum(1 for s in snapshot.seats.values() if s.occupied and not s.folded)
+
+
+def _lone_villain_stack_bb(snapshot: HandSnapshot, *, bb_size: float) -> float | None:
+    stacks: list[float] = []
+    for s in snapshot.seats.values():
+        if not s.occupied or s.folded or s.is_hero:
+            continue
+        if s.stack is not None:
+            stacks.append(float(s.stack))
+    if len(stacks) != 1 or bb_size <= 0:
+        return None
+    return stacks[0] / bb_size
+
+
+def _aqo_facing_preflop_3bet(snapshot: HandSnapshot, *, bb_size: float) -> bool:
+    if not _facing_bet(snapshot):
+        return False
+    if facing_3bet_after_hero_open(snapshot, bb_size=bb_size):
+        return True
+    tiers = preflop_raise_tiers(snapshot, bb_size=bb_size)
+    if len(tiers) < 2:
+        return False
+    hero_seat = next((s for s in snapshot.seats.values() if s.is_hero), None)
+    if hero_seat is None:
+        return False
+    hb = hero_seat.street_bet or 0.0
+    return _villain_max_street_bet(snapshot) > hb + 0.02
+
+
+def _aqo_jam_vs_short_3bet(snapshot: HandSnapshot, *, bb_size: float) -> bool:
+    if _preflop_active_players(snapshot) != 2:
+        return False
+    vil_bb = _lone_villain_stack_bb(snapshot, bb_size=bb_size)
+    if vil_bb is None or vil_bb > AQO_SHORT_VILLAIN_JAM_MAX_BB + 0.05:
+        return False
+    return _aqo_facing_preflop_3bet(snapshot, bb_size=bb_size)
+
+
+def _decide_aqo_passive_postflop(snapshot: HandSnapshot) -> Action:
+    """Q on K-high board (and similar): one-street calls, half-pot turn, third-pot river."""
+    prefix = "aqo_passive"
+    if _facing_villain_raise_over_hero(snapshot):
+        return Action(ActionKind.FOLD, f"{prefix}_fold_reraise")
+
+    street = snapshot.street
+    if street == "flop":
+        if _facing_bet(snapshot):
+            return Action(ActionKind.FOLD, f"{prefix}_flop_fold")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, f"{prefix}_flop_check")
+        return Action(ActionKind.FOLD, f"{prefix}_flop_fold")
+
+    if street == "turn":
+        if _facing_bet(snapshot):
+            if _bet_lte_half_pot(snapshot):
+                return Action(ActionKind.CALL, f"{prefix}_turn_call_half")
+            return Action(ActionKind.FOLD, f"{prefix}_turn_fold_big")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, f"{prefix}_turn_check")
+        return Action(ActionKind.FOLD, f"{prefix}_turn_fold")
+
+    if street == "river":
+        if _facing_bet(snapshot):
+            if snapshot.turn_street_check_through:
+                if _bet_lte_half_pot(snapshot):
+                    return Action(ActionKind.CALL, f"{prefix}_river_call_half")
+                return Action(ActionKind.FOLD, f"{prefix}_river_fold_big")
+            if _bet_lte_third_pot(snapshot):
+                return Action(ActionKind.CALL, f"{prefix}_river_call_third")
+            return Action(ActionKind.FOLD, f"{prefix}_river_fold_over_third")
+        if (
+            _flop_check_check_line(snapshot)
+            and snapshot.turn_street_check_through
+            and (_opponent_checked_to_hero(snapshot) or _can_bet(snapshot))
+        ):
+            return _bet_or_check(snapshot, 50, f"{prefix}_river_delay_half")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, f"{prefix}_river_check")
+        return Action(ActionKind.FOLD, f"{prefix}_river_fold")
+
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"{prefix}_check")
+    return Action(ActionKind.FOLD, f"{prefix}_fold")
+
+
+def _decide_aqo_postflop(snapshot: HandSnapshot) -> Action:
+    dp = _decide_board_trips_and_dp_boat(snapshot)
+    if dp is not None:
+        return dp
+    if _aqo_flopped_strong_top_pair(snapshot):
+        return _decide_ak_postflop(snapshot)
+    if _aqo_flopped_queen_with_king_board(snapshot):
+        return _decide_aqo_passive_postflop(snapshot)
+    draw = _decide_spec_combo_draw_line(snapshot, prefix="aqo")
+    if draw is not None:
+        return draw
+    hu_miss = _decide_ak_hu_missed_flop(snapshot)
+    if hu_miss is not None:
+        return hu_miss
+    if _facing_bet(snapshot):
+        return Action(ActionKind.FOLD, "aqo_miss_fold")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "aqo_miss_check")
+    return Action(ActionKind.FOLD, "aqo_miss_fold")
+
+
+def _decide_aqo_preflop(snapshot: HandSnapshot) -> Action:
+    key = hole_cards_key(snapshot.hero_hole_cards)
+    if key not in AQO_HANDS:
+        return Action(ActionKind.FOLD, "aqo_preflop_out")
+    bb_size = _preflop_bb_size(snapshot)
+    jam = _preflop_short_jam_call_fold(snapshot, key)
+    if jam is not None:
+        return jam
+
+    if preflop_facing_4bet_plus(snapshot, bb_size=bb_size):
+        return Action(ActionKind.FOLD, f"aqo_fold_vs_4bet_{key}")
+
+    if voluntary_raise_present(snapshot, bb_size=bb_size) and _facing_bet(snapshot):
+        if _aqo_jam_vs_short_3bet(snapshot, bb_size=bb_size):
+            return Action(
+                ActionKind.RAISE,
+                f"aqo_jam_vs_short_3bet_{key}",
+                raise_pot_percent=SIMPLE_FOUR_BET_PLUS_POT_PERCENT,
+            )
+        if _aqo_facing_preflop_3bet(snapshot, bb_size=bb_size):
+            three_bb = _villain_max_street_bet(snapshot) / bb_size
+            if three_bb <= AQO_THREE_BET_CALL_MAX_BB + 0.05:
+                return Action(ActionKind.CALL, f"aqo_call_vs_3bet_{key}")
+            return Action(ActionKind.FOLD, f"aqo_fold_vs_big_3bet_{key}")
+        return Action(ActionKind.CALL, f"aqo_call_vs_open_{key}")
+
+    if not voluntary_raise_present(snapshot, bb_size=bb_size):
+        if is_preflop_spot(snapshot):
+            return _open_raise(snapshot, f"aqo_open_{key}")
+
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"aqo_check_{key}")
+    return Action(ActionKind.FOLD, f"aqo_fold_{key}")
+
+
 def _decide_ak_postflop(snapshot: HandSnapshot) -> Action:
     hole, board = snapshot.hero_hole_cards, snapshot.board_cards
     dp = _decide_board_trips_and_dp_boat(snapshot)
@@ -812,6 +1482,10 @@ def _decide_ak_postflop(snapshot: HandSnapshot) -> Action:
     two_pair = _decide_hero_two_pair(snapshot)
     if two_pair is not None:
         return two_pair
+
+    hu_miss = _decide_ak_hu_missed_flop(snapshot)
+    if hu_miss is not None:
+        return hu_miss
 
     if not _ak_value_made(snapshot):
         if _facing_bet(snapshot):
@@ -832,6 +1506,95 @@ def _decide_ak_postflop(snapshot: HandSnapshot) -> Action:
     return _value_line_action(snapshot, prefix="ak")
 
 
+def _preflop_bb_size(snapshot: HandSnapshot) -> float:
+    """BB still on the blind: that post is the BB, even if a 2bb open looks like BB."""
+    layout = _load_table_layout(snapshot)
+    if snapshot.street == "preflop" and hero_is_big_blind_preflop(snapshot, layout):
+        hb = hero_street_bet_amount(snapshot)
+        vmax = 0.0
+        for s in snapshot.seats.values():
+            if s.occupied and not s.folded and not s.is_hero:
+                vmax = max(vmax, s.street_bet or 0.0)
+        if hb > 0.05 and vmax > hb + 0.03:
+            return hb
+    return infer_bb_size(snapshot) or 1.0
+
+
+def _sb_limped_half_bb_complete_spot(snapshot: HandSnapshot) -> bool:
+    """SB facing ~½ bb to complete after limps; not when BB (or anyone) has raised."""
+    bb_size = infer_bb_size(snapshot)
+    if bb_size is None or bb_size < 0.01:
+        return False
+    if voluntary_raise_present(snapshot, bb_size=bb_size):
+        return False
+    if count_limpers(snapshot, bb_size=bb_size) < 1:
+        return False
+    layout = _load_table_layout(snapshot)
+    hero_pos = hero_position_8max_with_fallback(snapshot, layout)
+    if hero_pos != "SB":
+        return False
+    to_call = snapshot.to_call or 0.0
+    if to_call <= 0.01:
+        return False
+    return to_call <= bb_size * 0.55 + 0.05
+
+
+def _decide_sb_limped_cheap_complete(snapshot: HandSnapshot) -> Action | None:
+    if not _sb_limped_half_bb_complete_spot(snapshot):
+        return None
+    key = hole_cards_key(snapshot.hero_hole_cards)
+    if not sb_limped_complete_call_shape(key):
+        return None
+    if _facing_bet(snapshot):
+        return Action(ActionKind.CALL, f"sb_limp_complete_call_{key}")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"sb_limp_complete_check_{key}")
+    return None
+
+
+def _bb_facing_min_open_spot(snapshot: HandSnapshot) -> bool:
+    """BB facing a single 2bb min-open; larger opens and 3-bets stay on the old range."""
+    if snapshot.street != "preflop" or not _facing_bet(snapshot):
+        return False
+    layout = _load_table_layout(snapshot)
+    if not hero_is_big_blind_preflop(snapshot, layout):
+        return False
+    bb_size = hero_street_bet_amount(snapshot)
+    if bb_size <= 0.05:
+        bb_size = infer_bb_size(snapshot)
+    if bb_size <= 0.05:
+        return False
+    max_villain = 0.0
+    raise_tiers = 0
+    seen: set[float] = set()
+    for s in snapshot.seats.values():
+        if not s.occupied or s.folded or s.is_hero:
+            continue
+        b = s.street_bet or 0.0
+        max_villain = max(max_villain, b)
+        if b > bb_size + 0.03:
+            rounded = round(b, 2)
+            if rounded not in seen:
+                seen.add(rounded)
+                raise_tiers += 1
+    if max_villain <= bb_size + 0.03:
+        return False
+    if raise_tiers >= 2:
+        return False
+    return max_villain <= bb_size * 2.0 + 0.08
+
+
+def _decide_bb_min_open_call(snapshot: HandSnapshot) -> Action | None:
+    if not _bb_facing_min_open_spot(snapshot):
+        return None
+    key = hole_cards_key(snapshot.hero_hole_cards)
+    if key in AK_HANDS or key in PREMIUM_PAIRS or key in AQO_HANDS:
+        return None
+    if not bb_min_open_call_shape(key):
+        return None
+    return Action(ActionKind.CALL, f"bb_min_open_call_{key}")
+
+
 def _decide_passive_speculative_preflop(
     snapshot: HandSnapshot,
     *,
@@ -841,7 +1604,7 @@ def _decide_passive_speculative_preflop(
 ) -> Action:
     """Limp/check/call only; never open or 3-bet (set-mine / connector lines)."""
     key = hole_cards_key(snapshot.hero_hole_cards)
-    bb_size = infer_bb_size(snapshot)
+    bb_size = _preflop_bb_size(snapshot)
     raise_live = voluntary_raise_present(snapshot, bb_size=bb_size)
     facing = _facing_bet(snapshot)
     call_vs_raise = facing_raise_call_reason or f"{prefix}_call_spec_odds"
@@ -972,11 +1735,12 @@ def _spec_flush_value_turn_river(
     pot = _pot(snapshot)
     stack = _hero_stack(snapshot)
     if snapshot.street == "turn":
+        turn_lead = _made_hand_turn_lead_pct(snapshot)
         if stack <= pot + 0.05:
             return _raise_or_call(snapshot, 100, "spec_flush_turn_jam")
         if pfr_in_front:
-            return _bet_or_check(snapshot, 75, "spec_flush_turn_bet_pfr")
-        return _bet_or_check(snapshot, 75, "spec_flush_turn_bet")
+            return _bet_or_check(snapshot, turn_lead, "spec_flush_turn_bet_pfr")
+        return _bet_or_check(snapshot, turn_lead, "spec_flush_turn_bet")
     if snapshot.street == "river":
         if _facing_villain_raise_over_hero(snapshot):
             tier = hero_flush_blocker_tier(hole_cards=hole, board_cards=board)
@@ -1052,6 +1816,22 @@ def _decide_spec_made_flush(snapshot: HandSnapshot) -> Action:
     return _spec_flush_value_line(snapshot, hole, board)
 
 
+def _decide_spec_combo_draw_line(
+    snapshot: HandSnapshot, *, prefix: str = "spec"
+) -> Action | None:
+    """Flush/straight/gutshot draws with implied-odds calls — shared by connectors + defended specs."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if speculative_combo_draw_outs(hole_cards=hole, board_cards=board) <= 0:
+        return None
+    if _facing_bet(snapshot):
+        if speculative_spec_draw_call_ok(snapshot):
+            return Action(ActionKind.CALL, f"{prefix}_draw_call_implied")
+        return Action(ActionKind.FOLD, f"{prefix}_draw_fold_odds")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"{prefix}_draw_check")
+    return Action(ActionKind.FOLD, f"{prefix}_draw_fold")
+
+
 def _decide_suited_connector_postflop(snapshot: HandSnapshot) -> Action:
     hole, board = snapshot.hero_hole_cards, snapshot.board_cards
     dp = _decide_board_trips_and_dp_boat(snapshot)
@@ -1071,15 +1851,9 @@ def _decide_suited_connector_postflop(snapshot: HandSnapshot) -> Action:
     if _spec_four_straight_board_without_top(hole, board):
         return _checkdown_action(snapshot, prefix="spec_straight_4board_no_top")
 
-    draw_outs = speculative_combo_draw_outs(hole_cards=hole, board_cards=board)
-    if draw_outs > 0:
-        if _facing_bet(snapshot):
-            if speculative_spec_draw_call_ok(snapshot):
-                return Action(ActionKind.CALL, "spec_draw_call_implied")
-            return Action(ActionKind.FOLD, "spec_draw_fold_odds")
-        if _can_check(snapshot):
-            return Action(ActionKind.CHECK, "spec_draw_check")
-        return Action(ActionKind.FOLD, "spec_draw_fold")
+    draw = _decide_spec_combo_draw_line(snapshot, prefix="spec")
+    if draw is not None:
+        return draw
 
     if _facing_bet(snapshot):
         return Action(ActionKind.FOLD, "spec_no_draw_fold")
@@ -1096,6 +1870,16 @@ def _villain_seat_all_in(seat: SeatSnapshot) -> bool:
     return bet > 0.05 and stack <= 0.05
 
 
+def _hero_preflop_wager(snapshot: HandSnapshot) -> float:
+    hb = snapshot.hero_street_bet or 0.0
+    if hb > 0.05:
+        return hb
+    hero_seat = next((s for s in snapshot.seats.values() if s.is_hero), None)
+    if hero_seat is None:
+        return 0.0
+    return hero_seat.street_bet or 0.0
+
+
 def _preflop_short_jam_amount(snapshot: HandSnapshot) -> float | None:
     """Largest street wager from a villain who is all-in preflop."""
     jam = 0.0
@@ -1106,6 +1890,37 @@ def _preflop_short_jam_amount(snapshot: HandSnapshot) -> float | None:
         found = True
         jam = max(jam, s.street_bet or 0.0)
     return jam if found else None
+
+
+def _preflop_reopen_shove_over_hero_raise(snapshot: HandSnapshot) -> bool:
+    """Micro all-in over our open (e.g. 3bb open → 4bb shove) reopens — not a set-mine jam."""
+    if snapshot.street != "preflop":
+        return False
+    committed = _hero_preflop_wager(snapshot)
+    bb = _preflop_bb_size(snapshot)
+    if committed <= bb * 1.8 + 0.05:
+        return False
+    jam = _preflop_short_jam_amount(snapshot)
+    if jam is None or jam <= committed + 0.05:
+        return False
+    extra = jam - committed
+    return extra <= bb * 2.0 + 0.05
+
+
+def _preflop_two_plus_villains_at_max_bet(snapshot: HandSnapshot) -> bool:
+    """Jam plus cold call (or two matching wagers) at the current high bet."""
+    vmax = _villain_max_street_bet(snapshot)
+    if vmax <= 0.05:
+        return False
+    n = sum(
+        1
+        for s in snapshot.seats.values()
+        if s.occupied
+        and not s.folded
+        and not s.is_hero
+        and (s.street_bet or 0.0) >= vmax - 0.03
+    )
+    return n >= 2
 
 
 def _preflop_live_raise_over_short_jam(snapshot: HandSnapshot) -> bool:
@@ -1125,6 +1940,8 @@ def _preflop_live_raise_over_short_jam(snapshot: HandSnapshot) -> bool:
 
 def _facing_cheap_preflop_short_jam(snapshot: HandSnapshot) -> bool:
     if snapshot.street != "preflop" or not _facing_bet(snapshot):
+        return False
+    if _preflop_reopen_shove_over_hero_raise(snapshot):
         return False
     if _preflop_live_raise_over_short_jam(snapshot):
         return False
@@ -1201,15 +2018,39 @@ def _pairs_ak_stackoff_raise_pct(key: str | None) -> int:
     return 75
 
 
+def _pairs_ak_war_raise_pct(
+    key: str | None, snapshot: HandSnapshot
+) -> int:
+    """AK goes 100% when a cold caller joins the max wager (jam + flat)."""
+    base = _pairs_ak_stackoff_raise_pct(key)
+    if key in AK_HANDS and _preflop_two_plus_villains_at_max_bet(snapshot):
+        return 100
+    return base
+
+
 def _decide_premium_ak_preflop(
     snapshot: HandSnapshot,
     bucket: HandBucket,
 ) -> Action:
     """QQ+/AK preflop wars; QQ+ at 100% pot, AK at 75%."""
     key = hole_cards_key(snapshot.hero_hole_cards)
-    bb_size = infer_bb_size(snapshot)
+    bb_size = _preflop_bb_size(snapshot)
     if _premium_stackoff_preflop(snapshot, key=key):
-        war_pct = _pairs_ak_stackoff_raise_pct(key)
+        war_pct = _pairs_ak_war_raise_pct(key, snapshot)
+        hb = _hero_preflop_wager(snapshot)
+        if (
+            hb > bb_size + 0.05
+            and _facing_bet(snapshot)
+            and (
+                _preflop_reopen_shove_over_hero_raise(snapshot)
+                or _preflop_two_plus_villains_at_max_bet(snapshot)
+            )
+        ):
+            return _raise_or_call(
+                snapshot,
+                war_pct,
+                f"pairs_ak_raise_vs_reopen_preflop_{key}",
+            )
         if _pairs_ak_facing_4bet_plus(snapshot, bb_size=bb_size):
             return _raise_or_call(
                 snapshot, war_pct, f"pairs_ak_jam_vs_4bet_{key}"
@@ -1279,7 +2120,84 @@ def _hero_bb_limped_spec_line(snapshot: HandSnapshot) -> bool:
     )
 
 
+def _hero_defended_from_big_blind(snapshot: HandSnapshot) -> bool:
+    """Out-of-range hand that reached postflop after defending the big blind."""
+    if snapshot.board_card_count < 3 and not snapshot.hero_saw_flop:
+        return False
+    if snapshot.hero_defended_as_bb or snapshot.hero_bb_limped_pot:
+        return True
+    layout = _load_table_layout(snapshot)
+    return hero_position_8max_with_fallback(snapshot, layout) == "BB"
+
+
+def _decide_out_of_range_postflop(snapshot: HandSnapshot) -> Action | None:
+    """Made hand in a hand we did not open with — before pairs_ak_fold_out."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    dp = _decide_board_trips_and_dp_boat(snapshot)
+    if dp is not None:
+        return dp
+    two_pair = _decide_hero_two_pair(snapshot)
+    if two_pair is not None:
+        return two_pair
+    if has_made_straight(hole_cards=hole, board_cards=board):
+        return _decide_spec_made_straight(snapshot)
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return _decide_spec_made_flush(snapshot)
+    if _hero_bb_limped_spec_line(snapshot):
+        return _decide_suited_connector_postflop(snapshot)
+    if _hero_defended_from_big_blind(snapshot):
+        if (
+            bb_limped_spec_shape(snapshot.hero_hole_cards)
+            or speculative_combo_draw_outs(hole_cards=hole, board_cards=board) > 0
+        ):
+            return _decide_suited_connector_postflop(snapshot)
+    draw = _decide_spec_combo_draw_line(snapshot, prefix="pairs_ak_defended")
+    if draw is not None:
+        return draw
+    return None
+
+
+def _hero_checked_this_street(snapshot: HandSnapshot) -> bool:
+    return bool(snapshot.hero_checked or snapshot.hero_checked_this_street)
+
+
+def _hero_stronger_than_two_pair(snapshot: HandSnapshot) -> bool:
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if has_full_house_or_better(hole_cards=hole, board_cards=board):
+        return True
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return True
+    if has_made_straight(hole_cards=hole, board_cards=board):
+        return True
+    if has_set_on_board(hole_cards=hole, board_cards=board):
+        return True
+    return hero_one_card_board_trips(hole_cards=hole, board_cards=board) is not None
+
+
+def _cap_river_check_call_at_75_pot(snapshot: HandSnapshot, action: Action) -> Action:
+    """After a river check, two pair and weaker fold to any size above 75% pot."""
+    if action.kind != ActionKind.CALL:
+        return action
+    if snapshot.street != "river":
+        return action
+    if not _facing_bet(snapshot):
+        return action
+    if not _hero_checked_this_street(snapshot):
+        return action
+    if _hero_stronger_than_two_pair(snapshot):
+        return action
+    if _bet_lte_75_pot(snapshot):
+        return action
+    return Action(ActionKind.FOLD, "river_check_fold_over_75")
+
+
 def decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
+    return _cap_river_check_call_at_75_pot(
+        snapshot, _decide_pairs_ak_strategy(snapshot)
+    )
+
+
+def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
     if not snapshot.hero_to_act:
         return Action(ActionKind.NONE, "waiting")
 
@@ -1289,28 +2207,38 @@ def decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
     bucket, key = classify_hand(snapshot.hero_hole_cards)
     if bucket == HandBucket.OUT:
         if snapshot.street != "preflop":
-            dp = _decide_board_trips_and_dp_boat(snapshot)
-            if dp is not None:
-                return dp
-            two_pair = _decide_hero_two_pair(snapshot)
-            if two_pair is not None:
-                return two_pair
-            if _hero_bb_limped_spec_line(snapshot):
-                return _decide_suited_connector_postflop(snapshot)
-        if snapshot.street == "preflop" and _facing_bet(snapshot):
-            jam = _preflop_short_jam_call_fold(snapshot, key)
-            if jam is not None:
-                return jam
-            return Action(ActionKind.FOLD, "pairs_ak_fold_out_of_range")
+            oop = _decide_out_of_range_postflop(snapshot)
+            if oop is not None:
+                return oop
+        if snapshot.street == "preflop":
+            sb_complete = _decide_sb_limped_cheap_complete(snapshot)
+            if sb_complete is not None:
+                return sb_complete
+            bb_min_open = _decide_bb_min_open_call(snapshot)
+            if bb_min_open is not None:
+                return bb_min_open
+            if _facing_bet(snapshot):
+                jam = _preflop_short_jam_call_fold(snapshot, key)
+                if jam is not None:
+                    return jam
+                return Action(ActionKind.FOLD, "pairs_ak_fold_out_of_range")
         if _can_check(snapshot):
             return Action(ActionKind.CHECK, "pairs_ak_check_out")
         return Action(ActionKind.FOLD, "pairs_ak_fold_out")
 
     if snapshot.street == "preflop":
+        sb_complete = _decide_sb_limped_cheap_complete(snapshot)
+        if sb_complete is not None:
+            return sb_complete
+        bb_min_open = _decide_bb_min_open_call(snapshot)
+        if bb_min_open is not None:
+            return bb_min_open
         if bucket == HandBucket.SMALL_PAIR:
             return _decide_small_pair_preflop(snapshot)
         if bucket == HandBucket.SUITED_CONNECTOR:
             return _decide_suited_connector_preflop(snapshot)
+        if bucket == HandBucket.AQO:
+            return _decide_aqo_preflop(snapshot)
         return _decide_premium_ak_preflop(snapshot, bucket)
 
     if bucket == HandBucket.SUITED_CONNECTOR:
@@ -1319,4 +2247,6 @@ def decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
         return _decide_small_pair_postflop(snapshot)
     if bucket == HandBucket.PREMIUM_PAIR:
         return _decide_premium_postflop(snapshot)
+    if bucket == HandBucket.AQO:
+        return _decide_aqo_postflop(snapshot)
     return _decide_ak_postflop(snapshot)

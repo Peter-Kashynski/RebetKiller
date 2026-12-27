@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -487,28 +488,45 @@ def set_intended_stack_to_max(
 
 
 _CLICK_EMPTY_SEAT_JS = r"""
-((preferAnchor) => {
+((preferAnchors) => {
   const isOpen = (seatEl) => {
     if (!seatEl) return false;
     const p = seatEl.querySelector('p[data-tcm-color*="global.light"]');
     const label = (p && p.textContent || "").trim().toLowerCase();
     return label === "invite" || label === "sit";
   };
-  const tryAnchor = (n) => {
+  const seatElFor = (n) => {
     const key = String(n);
-    const seatEl =
+    return (
       document.querySelector(
         '[data-request-seat-anchor="' + key + '"][data-seat-chip-target="' + key + '"]'
-      ) || document.querySelector('[data-request-seat-anchor="' + key + '"]');
+      ) || document.querySelector('[data-request-seat-anchor="' + key + '"]')
+    );
+  };
+  const tryAnchor = (n) => {
+    const seatEl = seatElFor(n);
     if (!isOpen(seatEl)) return false;
     seatEl.click();
     return true;
   };
-  if (preferAnchor != null && tryAnchor(preferAnchor)) {
-    return { ok: true, anchor: String(preferAnchor), reason: "click_empty_seat" };
+  const prefs = Array.isArray(preferAnchors)
+    ? preferAnchors
+    : preferAnchors == null
+      ? []
+      : [preferAnchors];
+  for (const n of prefs) {
+    if (tryAnchor(n)) {
+      return { ok: true, anchor: String(n), reason: "click_empty_seat" };
+    }
   }
+  const open = [];
   for (let n = 1; n <= 8; n++) {
-    if (tryAnchor(n)) return { ok: true, anchor: String(n), reason: "click_empty_seat" };
+    if (isOpen(seatElFor(n))) open.push(n);
+  }
+  if (!open.length) return { ok: false, reason: "no_empty_seat" };
+  const pick = open[Math.floor(Math.random() * open.length)];
+  if (tryAnchor(pick)) {
+    return { ok: true, anchor: String(pick), reason: "click_empty_seat" };
   }
   return { ok: false, reason: "no_empty_seat" };
 })
@@ -562,24 +580,28 @@ def click_empty_seat(
     reader: RebetDomReader,
     *,
     prefer_anchor: int | str | None = None,
+    prefer_anchors: list[int | str] | None = None,
     dry_run: bool = False,
 ) -> DomClickResult:
     """Click a vacant seat chip labeled Invite or SIT."""
+    ordered: list[int] = []
+    raw_prefs = list(prefer_anchors or [])
+    if prefer_anchor is not None:
+        raw_prefs = [prefer_anchor, *raw_prefs]
+    for item in raw_prefs:
+        if item is None or not str(item).isdigit():
+            continue
+        n = int(item)
+        if n not in ordered:
+            ordered.append(n)
     if dry_run:
-        return DomClickResult(
-            ok=True,
-            label=str(prefer_anchor) if prefer_anchor is not None else "any",
-            reason="dry_run",
-        )
+        label = str(ordered[0]) if ordered else "any"
+        return DomClickResult(ok=True, label=label, reason="dry_run")
     try:
         session = reader._ensure_session()  # noqa: SLF001
-        pref = (
-            int(prefer_anchor)
-            if prefer_anchor is not None and str(prefer_anchor).isdigit()
-            else None
+        raw = session.evaluate(
+            f"({_CLICK_EMPTY_SEAT_JS})({json.dumps(ordered)})"
         )
-        pref_js = "null" if pref is None else str(pref)
-        raw = session.evaluate(f"({_CLICK_EMPTY_SEAT_JS})({pref_js})")
     except Exception as exc:  # noqa: BLE001
         return DomClickResult(ok=False, reason=str(exc))
     if isinstance(raw, dict):

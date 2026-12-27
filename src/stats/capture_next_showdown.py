@@ -14,8 +14,7 @@ def capture_next_showdown_flag_path() -> Path:
     return _FLAG
 
 
-def clear_prior_dashboard_test_captures() -> int:
-    """Hide prior dashboard test rows in watch logs (gallery replaces old test shot)."""
+def _rewrite_hand_pnl_rows(predicate, mutate) -> int:
     from src.stats.strategy_pnl import discover_watch_logs
 
     changed = 0
@@ -32,10 +31,8 @@ def clear_prior_dashboard_test_captures() -> int:
             except json.JSONDecodeError:
                 out_lines.append(line)
                 continue
-            if rec.get("event") == "hand_pnl" and rec.get("dashboard_screenshot"):
-                rec["skip_daily_top_wins"] = True
-                rec.pop("win_screenshot", None)
-                rec.pop("dashboard_screenshot", None)
+            if rec.get("event") == "hand_pnl" and predicate(rec):
+                mutate(rec)
                 file_changed += 1
                 out_lines.append(json.dumps(rec, ensure_ascii=False))
             else:
@@ -44,6 +41,32 @@ def clear_prior_dashboard_test_captures() -> int:
             path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
             changed += file_changed
     return changed
+
+
+def clear_prior_dashboard_test_captures() -> int:
+    """Hide prior dashboard test rows in watch logs (gallery replaces old test shot)."""
+
+    def _hide(rec: dict) -> None:
+        rec["skip_daily_top_wins"] = True
+        rec.pop("win_screenshot", None)
+        rec.pop("dashboard_screenshot", None)
+
+    return _rewrite_hand_pnl_rows(
+        lambda rec: bool(rec.get("dashboard_screenshot")),
+        _hide,
+    )
+
+
+def hide_current_gallery_screenshots() -> int:
+    """Drop every current gallery screenshot so the next test capture stands alone."""
+
+    def _hide(rec: dict) -> None:
+        rec["skip_daily_top_wins"] = True
+
+    return _rewrite_hand_pnl_rows(
+        lambda rec: bool(rec.get("win_screenshot") or rec.get("dashboard_screenshot")),
+        _hide,
+    )
 
 
 def arm_capture_next_showdown(*, replace_prior_test: bool = False) -> Path:

@@ -177,6 +177,22 @@
     return null;
   };
 
+  const readSeatHudStats = (seatEl) => {
+    if (!seatEl || isSeatVacant(seatEl)) {
+      return { hands_won: null, hands_played: null };
+    }
+    for (const box of seatEl.querySelectorAll("div")) {
+      const text = (box.textContent || "").replace(/\s+/g, "");
+      const m = text.match(/^(\d+)\((\d+)\)$/);
+      if (!m) continue;
+      return {
+        hands_won: parseInt(m[1], 10),
+        hands_played: parseInt(m[2], 10),
+      };
+    }
+    return { hands_won: null, hands_played: null };
+  };
+
   const isSeatActing = (seatEl) => {
     if (!seatEl) return false;
     for (const el of seatEl.querySelectorAll("[data-tcm-color]")) {
@@ -631,6 +647,7 @@
       showdownWinnerAnchor = anchor;
       showdownPotAward = potAward;
     }
+    const hud = !vacant ? readSeatHudStats(seatEl) : { hands_won: null, hands_played: null };
     seats[anchor] = {
       anchor,
       occupied,
@@ -645,6 +662,8 @@
       acting,
       is_hero: anchor === seatAnchor,
       name: occupied ? readSeatDisplayName(seatEl) : null,
+      hands_won: hud.hands_won,
+      hands_played: hud.hands_played,
     };
   }
 

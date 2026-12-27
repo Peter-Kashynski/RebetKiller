@@ -1,4 +1,4 @@
-# Restart all 3 bots by running rc.ps1 / rb.ps1 / rp.ps1 in the Chrome, Brave, and BravePrivate tabs.
+# Restart all bots by running rc/rb/rp/rv/re in the named browser terminals.
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\BotLaunch.ps1"
 Set-Location (Join-Path $PSScriptRoot "..")
@@ -28,7 +28,9 @@ if (Test-Path $request) { Remove-Item $request -Force }
 $logs = @(
     "runs\dom_watch.jsonl",
     "runs\dom_watch_brave.jsonl",
-    "runs\dom_watch_brave_private.jsonl"
+    "runs\dom_watch_brave_private.jsonl",
+    "runs\dom_watch_vivaldi.jsonl",
+    "runs\dom_watch_edge.jsonl"
 )
 foreach ($log in $logs) {
     Stop-RebetBotLog -LogPath $log
@@ -44,7 +46,7 @@ do {
 Start-Sleep -Milliseconds 500
 Set-Content -Path $request -Value (Get-Date).ToString("o") -Encoding ascii
 
-$ackDeadline = (Get-Date).AddSeconds(8)
+$ackDeadline = (Get-Date).AddSeconds(10)
 while (-not (Test-Path $ack) -and (Get-Date) -lt $ackDeadline) {
     Start-Sleep -Milliseconds 200
 }
@@ -55,11 +57,26 @@ if (-not (Test-Path $ack)) {
 }
 
 $result = Get-Content $ack -Raw | ConvertFrom-Json
-if ($result.ok) {
-    Write-Host "Ran .\tools\rc.ps1 in Chrome, .\tools\rb.ps1 in Brave, and .\tools\rp.ps1 in BravePrivate."
+$expected = @(
+    @{ label = "Chrome"; cmd = ".\tools\rc.ps1" },
+    @{ label = "Brave"; cmd = ".\tools\rb.ps1" },
+    @{ label = "BravePrivate"; cmd = ".\tools\rp.ps1" },
+    @{ label = "Vivaldi"; cmd = ".\tools\rv.ps1" },
+    @{ label = "Edge"; cmd = ".\tools\re.ps1" }
+)
+$sentCmds = @($result.sent | ForEach-Object { [string]$_.cmd })
+$notSent = @($expected | Where-Object { $sentCmds -notcontains $_.cmd })
+if ($result.ok -and $notSent.Count -eq 0) {
+    Write-Host "Ran .\tools\rc.ps1 in Chrome, .\tools\rb.ps1 in Brave, .\tools\rp.ps1 in BravePrivate, .\tools\rv.ps1 in Vivaldi, and .\tools\re.ps1 in Edge."
     exit 0
 }
 
-Write-Host "Could not find these terminal tabs: $($result.missing -join ', ')"
+$missingLabels = @($result.missing)
+if ($notSent.Count -gt 0) {
+    $missingLabels += @($notSent | ForEach-Object { $_.label })
+}
+$missingLabels = @($missingLabels | Select-Object -Unique)
+Write-Host "Could not restart these bots: $($missingLabels -join ', ')"
 Write-Host "Open tabs: $($result.terminals -join ', ')"
+Write-Host "If Vivaldi or Edge is listed above, reload Cursor once (Ctrl+Shift+P -> Developer: Reload Window), then run .\tools\ra.ps1 again."
 exit 1

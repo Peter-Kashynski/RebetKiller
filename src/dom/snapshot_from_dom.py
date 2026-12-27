@@ -178,6 +178,15 @@ def _int(value: Any, *, default: int) -> int:
         return default
 
 
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _parse_seats(raw: Any) -> dict[str, SeatSnapshot]:
     if not isinstance(raw, dict):
         return {}
@@ -197,6 +206,8 @@ def _parse_seats(raw: Any) -> dict[str, SeatSnapshot]:
         elif stack is not None and not occupied:
             occupied = True
         name = item.get("name")
+        hands_won = item.get("hands_won")
+        hands_played = item.get("hands_played")
         out[key] = SeatSnapshot(
             anchor=key,
             occupied=occupied,
@@ -210,5 +221,7 @@ def _parse_seats(raw: Any) -> dict[str, SeatSnapshot]:
             is_hero=bool(item.get("is_hero")),
             name=str(name).strip() if name else None,
             away=away,
+            hands_won=_optional_int(hands_won),
+            hands_played=_optional_int(hands_played),
         )
     return out

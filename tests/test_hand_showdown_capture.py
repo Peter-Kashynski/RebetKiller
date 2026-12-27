@@ -2,8 +2,11 @@ from src.state.hand_state import HandSnapshot
 from src.state.seat_state import SeatSnapshot
 from src.stats.win_screenshot import (
     ShowdownShotBuffer,
+    _looks_like_next_hand_preflop,
+    big_win_screenshot_frame_ready,
     dashboard_showdown_capture_ready,
     hand_reached_showdown,
+    observer_showdown_capture_ready,
     rebet_hand_settled,
     rebet_payout_frame_ready,
     river_showdown_both_hands_visible,
@@ -159,6 +162,59 @@ def test_frame_ready_villain_cards():
 
 def test_frame_ready_full_board():
     assert showdown_frame_ready(_snap(board_cards=["Ah"] * 5))
+
+
+def test_observer_showdown_ok_when_hero_folded():
+    snap = _snap(
+        hero_folded=True,
+        hero_hole_cards=[],
+        opponent_hole_cards=["Kh", "Kc"],
+        seats={
+            "2": SeatSnapshot(anchor="2", occupied=True, is_hero=True),
+            "4": SeatSnapshot(
+                anchor="4", occupied=True, hole_cards=["Kh", "Kc"]
+            ),
+            "5": SeatSnapshot(
+                anchor="5", occupied=True, hole_cards=["Qd", "Qs"]
+            ),
+        },
+        showdown_payout_visible=True,
+        showdown_pot_award=12.0,
+    )
+    assert observer_showdown_capture_ready(snap)
+    assert not hand_reached_showdown(snap)
+
+
+def test_payout_with_facedown_river_not_big_win_frame():
+    snap = _snap(
+        street="river",
+        board_card_count=4,
+        board_cards=["8s", "Ah", "9c", "3h"],
+        hero_hole_cards=["8d", "Qd"],
+        showdown_payout_visible=True,
+        showdown_pot_award=43.99,
+        pot_displayed=43.99,
+    )
+    assert rebet_payout_frame_ready(snap)
+    assert not big_win_screenshot_frame_ready(snap)
+
+
+def test_fresh_preflop_deal_not_big_win_frame():
+    snap = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=0.75,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "CALL"],
+        check_call_mode="check",
+        hero_hole_cards=["4d", "Js"],
+        board_cards=[],
+        seats={
+            "2": SeatSnapshot(anchor="2", occupied=True, is_hero=True, stack=53.68),
+        },
+    )
+    assert _looks_like_next_hand_preflop(snap)
+    assert not big_win_screenshot_frame_ready(snap)
 
 
 def test_showdown_buffer_pending_for_hand():
