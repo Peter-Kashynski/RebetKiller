@@ -1,1 +1,1 @@
-& "$PSScriptRoot\run_bot_brave_private.ps1"
+& "$PSScriptRoot\run_bot_team_johnbowerisanit.ps1"

@@ -1,0 +1,393 @@
+"""Two-account team preflop. Role is derived per hand, not per process.
+
+Premium (QQ+) limps, then re-raises the partner's raise to 75% pot. Otherwise
+hero is the aggressor: open 4bb with any two, 50% pot squeeze if a third party
+raises, fold to the partner's re-raise.
+
+force_premium skips the QQ+ gate so the first account to act takes the premium
+line with any two cards (testing only).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Literal
+
+from src.config import ROOT
+from src.decision.action import Action, ActionKind
+from src.decision.chart_preflop import is_preflop_spot
+from src.decision.pair_strategy import _can_check, _facing_bet
+from src.poker.hole_cards import hole_cards_key
+from src.poker.position_8max import infer_bb_size
+from src.state.hand_state import HandSnapshot
+from src.state.seat_state import SeatSnapshot
+
+Role = Literal["aggressor", "premium", "continue", "fold"]
+RANK_ORDER = {"AA": 5, "KK": 4, "QQ": 3, "AKs": 2, "AKo": 1}
+PREMIUM_KEYS = frozenset(RANK_ORDER)
+DEFAULT_CFG_PATH = ROOT / "config" / "team" / "team.json"
+
+Fallback = Callable[[HandSnapshot], Action] | None
+
+
+@dataclass(frozen=True)
+class TeamConfig:
+    account: str
+    hero_username: str = ""
+    partner_username: str = ""
+    partner_seat_offset: int = 4
+    open_to_bb: float = 4.0
+    squeeze_pct_pot: int = 50
+    premium_reraise_pct_pot: int = 75
+    require_partner_name: bool = True
+    allow_any_offset: bool = True
+    strict_hero_name: bool = True
+    force_premium: bool = False
+    seat_anchors_clockwise: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8)
+    source: str = "default"
+
+    @classmethod
+    def load(cls, account: str, *, path: Path | None = None) -> TeamConfig:
+        cfg_path = path or DEFAULT_CFG_PATH
+        if not cfg_path.is_file():
+            return cls(account=account, source=f"missing:{cfg_path}")
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        mine = (data.get("accounts") or {}).get(account) or {}
+        clockwise = data.get("seat_anchors_clockwise") or [1, 2, 3, 4, 5, 6, 7, 8]
+        return cls(
+            account=account,
+            hero_username=str(mine.get("username", account)),
+            partner_username=str(mine.get("partner", "")),
+            partner_seat_offset=int(data.get("partner_seat_offset", 4)),
+            open_to_bb=float(data.get("open_to_bb", 4.0)),
+            squeeze_pct_pot=int(data.get("squeeze_pct_pot", 50)),
+            premium_reraise_pct_pot=int(data.get("premium_reraise_pct_pot", 75)),
+            require_partner_name=bool(data.get("require_partner_name", True)),
+            allow_any_offset=bool(data.get("allow_any_offset", True)),
+            strict_hero_name=bool(data.get("strict_hero_name", True)),
+            force_premium=bool(data.get("force_premium", False)),
+            seat_anchors_clockwise=tuple(int(x) for x in clockwise),
+            source=str(cfg_path),
+        )
+def _anchor_int(anchor: str | None) -> int | None:
+    if anchor is None:
+        return None
+    try:
+        return int(anchor)
+    except (TypeError, ValueError):
+        return None
+
+
+def _hero_seat(snapshot: HandSnapshot) -> SeatSnapshot | None:
+    for seat in snapshot.seats.values():
+        if seat.is_hero:
+            return seat
+    return None
+
+
+def _name_matches(seat: SeatSnapshot, team: TeamConfig) -> bool:
+    name = (seat.name or "").strip().lower()
+    return bool(name) and name == team.partner_username.strip().lower()
+
+
+def _scan_partner(
+    snapshot: HandSnapshot, team: TeamConfig, *, exclude: str
+) -> SeatSnapshot | None:
+    """Any live seat holding the partner name, nearest the offset first."""
+    hero_anchor = _anchor_int(exclude)
+    seq = team.seat_anchors_clockwise
+    ordered: list[str] = []
+    if hero_anchor is not None and hero_anchor in seq:
+        start = seq.index(hero_anchor)
+        ordered = [str(seq[(start + step) % len(seq)]) for step in range(1, len(seq))]
+    else:
+        ordered = [str(a) for a in seq]
+    for anchor in ordered:
+        seat = snapshot.seats.get(anchor)
+        if seat is None or not seat.occupied or seat.folded:
+            continue
+        if _name_matches(seat, team):
+            return seat
+    return None
+
+
+def _partner_seat(snapshot: HandSnapshot, team: TeamConfig) -> SeatSnapshot | None:
+    """Partner at the configured offset; any live seat when the offset misses."""
+    hero = _hero_seat(snapshot)
+    if hero is None:
+        return None
+    hero_anchor = _anchor_int(hero.anchor)
+    if hero_anchor is None:
+        return None
+    seq = team.seat_anchors_clockwise
+    if hero_anchor not in seq:
+        return None
+    want = seq[(seq.index(hero_anchor) + team.partner_seat_offset) % len(seq)]
+    seat = snapshot.seats.get(str(want))
+    named = bool(team.partner_username)
+    if seat is not None and seat.occupied and not seat.folded:
+        if not named or _name_matches(seat, team):
+            return seat
+    if not team.allow_any_offset or not named:
+        return None
+    return _scan_partner(snapshot, team, exclude=hero.anchor)
+
+
+def _hero_name_ok(snapshot: HandSnapshot, team: TeamConfig) -> bool:
+    if not (team.strict_hero_name and team.hero_username):
+        return True
+    hero = _hero_seat(snapshot)
+    if hero is None or not hero.name:
+        return True
+    return hero.name.strip().lower() == team.hero_username.strip().lower()
+
+def _last_raiser_anchor(
+    snapshot: HandSnapshot, *, bb_size: float, prefer: str | None = None
+) -> str | None:
+    """Anchor holding the largest wager above the BB (None = unraised)."""
+    threshold = (bb_size if bb_size > 0 else 1.0) + 0.02
+    best_bet = threshold
+    at_max: list[str] = []
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded:
+            continue
+        bet = seat.street_bet or 0.0
+        if bet > best_bet + 0.01:
+            best_bet = bet
+            at_max = [seat.anchor]
+        elif abs(bet - best_bet) <= 0.01 and bet > threshold:
+            at_max.append(seat.anchor)
+    if not at_max:
+        return None
+    if prefer is not None and prefer in at_max:
+        return prefer
+    return at_max[0]
+
+
+def _hero_raised(snapshot: HandSnapshot, bb: float) -> bool:
+    hero = _hero_seat(snapshot)
+    return hero is not None and (hero.street_bet or 0.0) > bb + 0.02
+
+
+def _partner_at_bb(partner: SeatSnapshot, bb: float) -> bool:
+    return abs((partner.street_bet or 0.0) - bb) <= 0.03
+
+
+def _raise_to_bb(snapshot: HandSnapshot, bb: float, team: TeamConfig, reason: str) -> Action:
+    stack = (_hero_seat(snapshot) or SeatSnapshot(anchor="0")).stack
+    if stack is not None and stack > 0 and bb * team.open_to_bb >= stack:
+        return Action(ActionKind.RAISE, f"{reason}_jam", raise_to_bb=team.open_to_bb)
+    return Action(ActionKind.RAISE, reason, raise_to_bb=team.open_to_bb)
+
+
+def _raise_pct(snapshot: HandSnapshot, pct: int, reason: str) -> Action:
+    stack = (_hero_seat(snapshot) or SeatSnapshot(anchor="0")).stack
+    if stack is not None and stack > 0 and (snapshot.pot or 0.0) * (pct / 100.0) >= stack:
+        return Action(ActionKind.RAISE, f"{reason}_jam", raise_pot_percent=pct)
+    return Action(ActionKind.RAISE, reason, raise_pot_percent=pct)
+
+def _fallback(snapshot: HandSnapshot, fallback: Fallback, reason: str) -> Action:
+    if fallback is None:
+        from src.decision.check_down import decide_check_down
+
+        fallback = decide_check_down
+    action = fallback(snapshot)
+    if action.kind == ActionKind.NONE:
+        return action
+    return Action(
+        action.kind,
+        f"{reason}|{action.reason}",
+        action.raise_to_bb,
+        action.raise_pot_percent,
+    )
+
+
+def _score(cards: list[str]) -> int:
+    return RANK_ORDER.get(hole_cards_key(cards) or "", 0)
+
+
+def _acted_first(snapshot: HandSnapshot, partner: SeatSnapshot, bb: float) -> str:
+    """Who acts first of the two: 'hero' or 'partner'."""
+    hero = _hero_seat(snapshot)
+    hb = (hero.street_bet or 0.0) if hero is not None else 0.0
+    pb = partner.street_bet or 0.0
+    if pb > bb + 0.02:
+        return "partner"
+    if hb > bb + 0.02:
+        return "hero"
+    from src.poker.position_8max import hero_is_big_blind_preflop
+
+    if hero_is_big_blind_preflop(snapshot, None):
+        return "partner"
+    if hb > 0.05 and abs(hb - bb / 2.0) <= 0.03:
+        return "hero"
+    if pb >= bb - 0.03:
+        return "partner"
+    return "hero"
+
+
+def _role_for_hand(
+    snapshot: HandSnapshot,
+    partner: SeatSnapshot,
+    raiser: str | None,
+    bb: float,
+    team: TeamConfig,
+    peer: list[str] | None = None,
+) -> tuple[Role | None, str]:
+    """Role from hand strength (card mode) or from QQ+ (normal mode)."""
+    premium_hand = hole_cards_key(snapshot.hero_hole_cards) in PREMIUM_KEYS
+    if peer is None:
+        return None, "team_wait_peer"
+    peer_premium = hole_cards_key(peer) in PREMIUM_KEYS
+    if not (team.force_premium or premium_hand or peer_premium):
+        return None, "team_no_premium"
+    if team.force_premium or (premium_hand and peer_premium):
+        hero_score = _score(snapshot.hero_hole_cards)
+        peer_score = _score(peer)
+        if hero_score == peer_score:
+            hero_premium = _acted_first(snapshot, partner, bb) != "partner"
+        else:
+            hero_premium = hero_score > peer_score
+        if not hero_premium:
+            return "aggressor", "team_aggressor_lower"
+    elif not premium_hand:
+        return "aggressor", "team_aggressor_partner_premium"
+    if _hero_raised(snapshot, bb):
+        if premium_hand and hole_cards_key(snapshot.hero_hole_cards) in (
+            "AA", "KK", "QQ"
+        ):
+            return "continue", "team_premium_4bet_call"
+        return "fold", "team_premium_4bet_fold_ak"
+    if raiser is None:
+        if _partner_at_bb(partner, bb):
+            return "aggressor", "team_aggressor_partner_limped"
+        return "premium", ("team_premium" if premium_hand else "team_premium_stronger")
+    if raiser == partner.anchor:
+        return "premium", "team_premium_3bet"
+    return None, "team_third_party_raise"
+
+
+def _postflop_qq_vs_ak(snapshot: HandSnapshot, peer: list[str]) -> Action | None:
+    """Flop rules when the team holds QQ and AK together. None = normal rules."""
+    if snapshot.street != "flop" or not snapshot.hero_to_act:
+        return None
+    from src.poker.hand_strength import card_rank
+
+    hero_key = hole_cards_key(snapshot.hero_hole_cards)
+    peer_key = hole_cards_key(peer)
+    if {hero_key, peer_key} not in ({"QQ", "AKs"}, {"QQ", "AKo"}):
+        return None
+    ranks = {card_rank(c) for c in snapshot.board_cards}
+    ak_paired = bool(ranks & {14, 13})
+    qq_set = 12 in ranks
+    hero_is_ak = hero_key in ("AKs", "AKo")
+    facing = _facing_bet(snapshot)
+    if ak_paired and not qq_set:
+        if hero_is_ak:
+            if facing:
+                return Action(ActionKind.CALL, "team_flop_ak_paired_call")
+            return Action(ActionKind.BET_HALF_POT, "team_flop_ak_paired_bet")
+        if facing:
+            return Action(ActionKind.FOLD, "team_flop_ak_paired_qq_fold")
+        return Action(ActionKind.CHECK, "team_flop_ak_paired_qq_check")
+    if not ak_paired:
+        if hero_is_ak:
+            if facing:
+                return Action(ActionKind.FOLD, "team_flop_qq_overpair_ak_fold")
+            return Action(ActionKind.CHECK, "team_flop_qq_overpair_ak_check")
+        if facing:
+            return Action(ActionKind.CALL, "team_flop_qq_overpair_qq_call")
+        return Action(ActionKind.BET_HALF_POT, "team_flop_qq_overpair_bet")
+    return None
+
+
+def _aggressor(
+    snapshot: HandSnapshot,
+    partner: SeatSnapshot,
+    raiser: str | None,
+    bb: float,
+    team: TeamConfig,
+    role_reason: str,
+    peer: list[str] | None = None,
+) -> Action:
+    if raiser == partner.anchor:
+        if (
+            hole_cards_key(snapshot.hero_hole_cards) in ("AKs", "AKo")
+            and peer is not None
+            and hole_cards_key(peer) == "QQ"
+        ):
+            return Action(ActionKind.CALL, f"{role_reason}_call_ak_vs_qq")
+        return Action(ActionKind.FOLD, f"{role_reason}_fold_to_3bet")
+    if raiser is None:
+        return _raise_to_bb(snapshot, bb, team, f"{role_reason}_open_4bb")
+    if _partner_at_bb(partner, bb):
+        return Action(ActionKind.FOLD, f"{role_reason}_fold_to_raise")
+    return _raise_pct(snapshot, team.squeeze_pct_pot, f"{role_reason}_squeeze_{raiser}")
+
+
+def _premium(
+    snapshot: HandSnapshot,
+    partner: SeatSnapshot,
+    raiser: str | None,
+    team: TeamConfig,
+    fallback: Fallback,
+    role_reason: str,
+) -> Action:
+    if raiser == partner.anchor:
+        return _raise_pct(snapshot, team.premium_reraise_pct_pot, f"{role_reason}_3bet_75")
+    if raiser is None:
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, f"{role_reason}_limp_check")
+        if _facing_bet(snapshot):
+            return Action(ActionKind.CALL, f"{role_reason}_limp_call")
+        return Action(ActionKind.CALL, f"{role_reason}_limp_call_heuristic")
+    return _raise_pct(snapshot, team.premium_reraise_pct_pot, f"{role_reason}_3bet_75_over_raise")
+
+
+def decide_team_preflop(
+    snapshot: HandSnapshot,
+    *,
+    team: TeamConfig,
+    fallback: Fallback = None,
+    peer: list[str] | None = None,
+) -> Action:
+    if not snapshot.hero_to_act:
+        return Action(ActionKind.NONE, "team_waiting")
+    if len(snapshot.hero_hole_cards) < 2:
+        return Action(ActionKind.NONE, "team_unknown_hole_cards")
+    if peer is None:
+        from src.team.sync import read_peer
+
+        peer = read_peer(team.partner_username)
+    if not is_preflop_spot(snapshot):
+        post_partner = _partner_seat(snapshot, team)
+        if post_partner is not None and not post_partner.folded and peer is not None:
+            special = _postflop_qq_vs_ak(snapshot, peer)
+            if special is not None:
+                return special
+        return _fallback(snapshot, fallback, "team_postflop")
+    if not _hero_name_ok(snapshot, team):
+        return _fallback(snapshot, fallback, "team_hero_name_mismatch")
+
+    partner = _partner_seat(snapshot, team)
+    if partner is None:
+        return _fallback(snapshot, fallback, "team_no_partner")
+    if partner.folded:
+        return _fallback(snapshot, fallback, "team_partner_folded")
+
+    bb = infer_bb_size(snapshot)
+    raiser = _last_raiser_anchor(snapshot, bb_size=bb, prefer=partner.anchor)
+    role, role_reason = _role_for_hand(snapshot, partner, raiser, bb, team, peer)
+    if role is None:
+        if role_reason == "team_wait_peer":
+            return Action(ActionKind.NONE, "team_wait_peer")
+        return _fallback(snapshot, fallback, role_reason)
+    if role == "continue":
+        return Action(ActionKind.CALL, role_reason)
+    if role == "fold":
+        return Action(ActionKind.FOLD, role_reason)
+    if role == "aggressor":
+        return _aggressor(snapshot, partner, raiser, bb, team, role_reason, peer)
+    return _premium(snapshot, partner, raiser, team, fallback, role_reason)

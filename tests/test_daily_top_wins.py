@@ -208,3 +208,63 @@ def test_daily_top_wins_embeds_screenshot_data_url(tmp_path, monkeypatch):
     url = report.daily_top_wins()["2026-12-25"][0]["screenshot_data_url"]
     assert url is not None
     assert url.startswith("data:image/png;base64,")
+
+
+def test_team_big_win_screenshot_lists_with_pairs_default(tmp_path, monkeypatch):
+    png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+        b"\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01"
+        b"\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    shot_rel = "runs/hand_shots/team_bobbymack/hand_3.png"
+    shot_path = tmp_path / shot_rel
+    shot_path.parent.mkdir(parents=True)
+    shot_path.write_bytes(png)
+
+    pairs = tmp_path / "dom_watch.jsonl"
+    pairs.write_text(
+        json.dumps(
+            {
+                "event": "session_start",
+                "strategy": "pairs_Axs_54s+",
+                "ts": "2026-12-27T10:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    team = tmp_path / "team_bobbymack.jsonl"
+    team.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in (
+                {
+                    "event": "session_start",
+                    "strategy": "team_bobbymack",
+                    "ts": "2026-12-27T21:00:00+00:00",
+                },
+                {
+                    "event": "hand_pnl",
+                    "strategy": "team_bobbymack",
+                    "ts": "2026-12-27T21:19:32+00:00",
+                    "profit_chips": 12.22,
+                    "profit_bb": 24.44,
+                    "bb_size": 0.5,
+                    "hand_number": 3,
+                    "win_screenshot": shot_rel,
+                },
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    import src.stats.strategy_pnl as spnl
+
+    monkeypatch.setattr(spnl, "ROOT", tmp_path)
+    report = aggregate_strategy_pnl_paths([pairs, team])
+    assert report.default_strategy == "pairs_Axs_54s+"
+    wins = report.daily_top_wins()["2026-12-27"]
+    assert wins[0]["profit_bb"] == 24.44
+    assert wins[0]["screenshot_data_url"]

@@ -119,3 +119,50 @@ def test_same_month_day_different_year_merges_for_display():
     assert daily[0].date == "2026-12-25"
     assert daily[0].hands == 2
     assert daily[0].profit_bb == 2.0
+    assert daily[0].cumulative_bb == [2.0, 2.0]
+
+
+def test_daily_cumulative_bb_resets_each_day():
+    lines = [
+        {
+            "event": "session_start",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2026-12-26T15:00:00+00:00",
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2026-12-26T15:01:00+00:00",
+            "profit_chips": 1.0,
+            "profit_bb": 2.0,
+            "bb_size": 0.5,
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2026-12-26T16:01:00+00:00",
+            "profit_chips": -0.5,
+            "profit_bb": -1.0,
+            "bb_size": 0.5,
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "pairs_Axs_54s+",
+            "ts": "2026-12-27T15:01:00+00:00",
+            "profit_chips": 1.5,
+            "profit_bb": 3.0,
+            "bb_size": 0.5,
+        },
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        for row in lines:
+            f.write(json.dumps(row) + "\n")
+        path = Path(f.name)
+
+    report = aggregate_strategy_pnl(path)
+    daily = {row.date: row for row in report.sorted_daily()}
+    assert daily["2026-12-26"].cumulative_bb == [2.0, 1.0]
+    assert daily["2026-12-27"].cumulative_bb == [3.0]
+    payload = {row["date"]: row for row in report.to_dict()["daily"]}
+    assert payload["2026-12-26"]["cumulative_bb"] == [2.0, 1.0]
+    assert payload["2026-12-27"]["cumulative_bb"] == [3.0]

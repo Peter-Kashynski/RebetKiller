@@ -2,7 +2,11 @@ import json
 import tempfile
 from pathlib import Path
 
-from src.stats.strategy_pnl import aggregate_strategy_pnl, aggregate_strategy_pnl_paths
+from src.stats.strategy_pnl import (
+    aggregate_strategy_pnl,
+    aggregate_strategy_pnl_paths,
+    discover_watch_logs,
+)
 
 
 def test_aggregate_hand_pnl_by_strategy():
@@ -92,3 +96,11 @@ def test_legacy_pairs_ak_merges_into_canonical_name():
     row = report.strategies["pairs_Axs_54s+"]
     assert row.hands == 2
     assert row.profit_bb == 3.0
+
+
+def test_discover_watch_logs_includes_team_jsonl(tmp_path):
+    (tmp_path / "dom_watch.jsonl").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "team_bobbymack.jsonl").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "other.jsonl").write_text("{}\n", encoding="utf-8")
+    names = [p.name for p in discover_watch_logs(tmp_path)]
+    assert names == ["dom_watch.jsonl", "team_bobbymack.jsonl"]

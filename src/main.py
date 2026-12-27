@@ -5,6 +5,7 @@ import json
 import sys
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -28,7 +29,13 @@ from src.dom.rebet_reader import DomConfig, RebetDomReader
 from src.dom.snapshot_from_dom import snapshot_from_dom
 from src.state.hand_state import HandSnapshot
 from src.state.tracker import HandTracker
-from src.strategy.strategy_names import is_pairs_axs_54s_plus, strategy_log_name
+from src.decision.team_preflop import TeamConfig, decide_team_preflop
+from src.strategy.strategy_names import (
+    TEAM_ACCOUNTS,
+    is_pairs_axs_54s_plus,
+    strategy_log_name,
+    team_account,
+)
 
 # After hand_end / hand_start, wait before first-to-act preflop if hole cards are not in DOM yet.
 
@@ -123,6 +130,7 @@ def run_loop(
     cdp_url_override: str | None,
     print_events: bool,
     strategy: str,
+    team_config_path: Path | None = None,
 ) -> int:
     cfg = load_site_config(config_path)
     if monitor_override is not None:
@@ -151,10 +159,25 @@ def run_loop(
         from src.decision.pairs_ak_strategy import decide_pairs_ak_strategy
 
         decide = decide_pairs_ak_strategy
+    elif strategy in TEAM_ACCOUNTS:
+        from src.decision.pairs_ak_strategy import decide_pairs_ak_strategy
+
+        team_cfg = TeamConfig.load(team_account(strategy) or "", path=team_config_path)
+        decide = partial(
+            decide_team_preflop,
+            team=team_cfg,
+            fallback=decide_pairs_ak_strategy,
+        )
     elif strategy == "pair":
         decide = decide_pair_strategy
     else:
         decide = decide_check_down
+    if strategy in TEAM_ACCOUNTS:
+        print(
+            f"TEAM account={team_cfg.account!r} partner={team_cfg.partner_username!r} "
+            f"offset={team_cfg.partner_seat_offset} src={team_cfg.source}"
+        )
+
     human_delay = uses_human_delay(strategy, watch=watch)
     if log_path:
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -294,6 +317,14 @@ def run_loop(
             snap, events2 = tracker.update(raw)
             events.extend(events2)
 
+        if (
+            strategy in TEAM_ACCOUNTS
+            and len(snap.hero_hole_cards) >= 2
+        ):
+            from src.team.sync import publish
+
+            publish(team_cfg.account, snap.hero_hole_cards)
+
         top_up_paused = False
         top_up_just_completed = False
         if act_mode and not dry_run and top_up is not None and dom_reader is not None:
@@ -322,6 +353,10 @@ def run_loop(
 
         for ev in events:
             if ev.event == "hand_start":
+                if strategy in TEAM_ACCOUNTS:
+                    from src.team.sync import clear
+
+                    clear(team_cfg.account)
                 preflop_deal_ready_at = time.monotonic() + PREFLOP_DEAL_GRACE_S
                 hand_stack_start = _hero_stack_chips(snap)
                 console_preflop_lines = []
@@ -761,6 +796,8 @@ def main(argv: list[str] | None = None) -> int:
             "simple_preflop",
             "pairs_Axs_54s+",
             "pairs_ak",
+            "team_bobbymack",
+            "team_johnbowerisanit",
         ),
         default="check_down",
         help=(
@@ -769,6 +806,12 @@ def main(argv: list[str] | None = None) -> int:
             "pairs_Axs_54s+ = 22-JJ, suited Axs + 54s+, QQ+/AK (pairs_ak alias); "
             "hu_preflop = chart preflop + pair postflop; pair; check_down."
         ),
+    )
+    parser.add_argument(
+        "--team-config",
+        type=Path,
+        default=ROOT / "config" / "team" / "team.json",
+        help="Two-account team config (partner username, seat offset, sizing).",
     )
     parser.add_argument("--log", type=Path, help="Append JSONL events to this file.")
     parser.add_argument(
@@ -849,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
         cdp_url_override=args.cdp_url,
         print_events=print_events,
         strategy=args.strategy,
+        team_config_path=args.team_config,
     )
 
 

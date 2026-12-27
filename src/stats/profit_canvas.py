@@ -37,6 +37,24 @@ def _dashboard_payload(report) -> dict:
     return payload
 
 
+def _live_dashboard_payload(report) -> dict:
+    """LIVE snapshot without screenshot blobs so the canvas can compile."""
+    payload = _dashboard_payload(report)
+    wins = payload.get("daily_top_wins")
+    if not isinstance(wins, dict):
+        return payload
+    slim: dict = {}
+    for day, rows in wins.items():
+        slim_rows = []
+        for row in rows:
+            item = dict(row)
+            item["screenshot_data_url"] = None
+            slim_rows.append(item)
+        slim[day] = slim_rows
+    payload["daily_top_wins"] = slim
+    return payload
+
+
 def dashboard_json_path(*, runs_dir: Path | None = None) -> Path:
     root_runs = runs_dir or (ROOT / "runs")
     return root_runs / DASHBOARD_JSON_NAME
@@ -111,7 +129,7 @@ def update_canvas_live_snapshot(
         if not quiet:
             print(f"Canvas not found: {canvas_path}", file=__import__("sys").stderr)
         return False
-    payload = json.dumps(_dashboard_payload(report), indent=2)
+    payload = json.dumps(_live_dashboard_payload(report), indent=2)
     text = canvas_path.read_text(encoding="utf-8")
     pattern = re.compile(
         re.escape(LIVE_START) + r".*?" + re.escape(LIVE_END),
@@ -127,7 +145,7 @@ def update_canvas_live_snapshot(
 
     def _inject(_match: re.Match[str]) -> str:
         return (
-            f"{LIVE_START}\nexport const STRATEGY_PNL_LIVE = {payload} as const;\n"
+            f"{LIVE_START}\nexport const STRATEGY_PNL_LIVE = {payload};\n"
             f"{LIVE_END}"
         )
 
@@ -192,7 +210,7 @@ def update_canvas_embed(
 
     def _inject(_match: re.Match[str]) -> str:
         return (
-            f"{DATA_START}\nexport const STRATEGY_PNL_DATA = {payload} as const;\n"
+            f"{DATA_START}\nexport const STRATEGY_PNL_DATA = {payload};\n"
             f"{DATA_END}"
         )
 

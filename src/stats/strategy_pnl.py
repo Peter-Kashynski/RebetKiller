@@ -33,7 +33,10 @@ DAILY_BIG_HAND_MIN_BB = 20.0
 TABLE_BUY_IN_CHIPS = 100.0
 TABLE_REBUY_CHIPS = 80.0
 
-from src.strategy.strategy_names import normalize_strategy_for_stats
+from src.strategy.strategy_names import (
+    is_pairs_axs_54s_plus,
+    normalize_strategy_for_stats,
+)
 
 
 @dataclass
@@ -62,6 +65,7 @@ class DayPnlSummary:
     wins: int = 0
     losses: int = 0
     breakeven: int = 0
+    cumulative_bb: list[float] = field(default_factory=list)
 
     @property
     def bb_per_100(self) -> float | None:
@@ -98,7 +102,11 @@ class PnlReport:
     def sorted_daily(self) -> list[DayPnlSummary]:
         """One row per month-day (report TZ) so clock-skew years do not duplicate chart columns."""
         merged: dict[str, DayPnlSummary] = {}
-        for row in self.daily.values():
+        rows = sorted(
+            self.daily.values(),
+            key=lambda r: LEGACY_HAND_PNL_DAY if r.date == UNDATED_DAY_KEY else r.date,
+        )
+        for row in rows:
             iso = LEGACY_HAND_PNL_DAY if row.date == UNDATED_DAY_KEY else row.date
             bucket = iso[5:] if len(iso) >= 10 else iso
             if bucket not in merged:
@@ -111,6 +119,7 @@ class PnlReport:
                     wins=row.wins,
                     losses=row.losses,
                     breakeven=row.breakeven,
+                    cumulative_bb=list(row.cumulative_bb),
                 )
                 continue
             cur = merged[bucket]
@@ -123,6 +132,8 @@ class PnlReport:
             cur.wins += row.wins
             cur.losses += row.losses
             cur.breakeven += row.breakeven
+            base = cur.cumulative_bb[-1] if cur.cumulative_bb else 0.0
+            cur.cumulative_bb.extend(base + x for x in row.cumulative_bb)
         return sorted(merged.values(), key=lambda r: r.date)
 
     def daily_top_wins(self) -> dict[str, list[dict[str, Any]]]:
@@ -174,6 +185,7 @@ class PnlReport:
                     "wins": d.wins,
                     "losses": d.losses,
                     "breakeven": d.breakeven,
+                    "cumulative_bb": [round(x, 4) for x in d.cumulative_bb],
                 }
                 for d in self.sorted_daily()
             ],
@@ -277,10 +289,12 @@ def _touch(report: PnlReport, strategy: str) -> StrategyPnlSummary:
 
 
 def discover_watch_logs(runs_dir: Path) -> list[Path]:
-    """All account watch logs (e.g. Brave + Chrome) under runs/."""
+    """All account watch logs (Brave/Chrome plus team_*.jsonl) under runs/."""
     if not runs_dir.is_dir():
         return []
-    return sorted(runs_dir.glob("dom_watch*.jsonl"))
+    paths = list(runs_dir.glob("dom_watch*.jsonl"))
+    paths.extend(runs_dir.glob("team_*.jsonl"))
+    return sorted(set(paths))
 
 
 def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
@@ -361,7 +375,11 @@ def _apply_hand_pnl_record(
 ) -> str | None:
     if rec.get("event") == "session_start" and rec.get("strategy"):
         found_default = normalize_strategy_for_stats(str(rec["strategy"]))
-        report.default_strategy = found_default
+        # Keep the main pairs strategy as dashboard default when team logs load later.
+        if report.default_strategy is None or is_pairs_axs_54s_plus(found_default):
+            report.default_strategy = found_default
+        elif not is_pairs_axs_54s_plus(report.default_strategy):
+            report.default_strategy = found_default
         return found_default
     if rec.get("event") == "top_up":
         return found_default
@@ -384,46 +402,46 @@ def _apply_hand_pnl_record(
     # Sequential across merged account logs (table hand_number repeats per session).
     row.hand_numbers.append(row.hands)
 
-    canon = report.default_strategy or default_strategy
-    if canon is None or strat == normalize_strategy_for_stats(str(canon)):
-        day = _touch_day(report, _day_key_from_record(rec))
-        day.hands += 1
-        day.profit_chips += profit_chips
-        day.profit_bb += profit_bb
-        if rec.get("hero_saw_flop"):
-            day.flop_hands += 1
-        if abs(profit_bb) < 0.05:
-            day.breakeven += 1
-        elif profit_bb > 0:
-            day.wins += 1
-        else:
-            day.losses += 1
-        day_key = _day_key_from_record(rec)
-        if rec.get("skip_daily_top_wins"):
-            pass
-        else:
-            shot = rec.get("win_screenshot")
-            qualifies = profit_bb > DAILY_BIG_HAND_MIN_BB and profit_chips > 0
-            # Real big wins used to set dashboard_screenshot too; only hide
-            # captures that are not a qualifying daily big hand.
-            test_capture = bool(rec.get("dashboard_screenshot"))
-            if shot and _screenshot_data_url(str(shot)) and (
-                qualifies or test_capture
-            ):
-                hist = rec.get("hand_history")
-                report.big_wins.append(
-                    BigWinHand(
-                        day=day_key,
-                        profit_bb=profit_bb,
-                        profit_chips=profit_chips,
-                        hand_max_pot=float(rec.get("hand_max_pot") or 0.0),
-                        hand_number=rec.get("hand_number"),
-                        hand_history=str(hist) if hist else None,
-                        win_screenshot=str(shot),
-                        log_seq=log_seq,
-                        dashboard_test_capture=test_capture,
-                    )
+    day = _touch_day(report, _day_key_from_record(rec))
+    day.hands += 1
+    day.profit_chips += profit_chips
+    day.profit_bb += profit_bb
+    day_prev = day.cumulative_bb[-1] if day.cumulative_bb else 0.0
+    day.cumulative_bb.append(day_prev + profit_bb)
+    if rec.get("hero_saw_flop"):
+        day.flop_hands += 1
+    if abs(profit_bb) < 0.05:
+        day.breakeven += 1
+    elif profit_bb > 0:
+        day.wins += 1
+    else:
+        day.losses += 1
+    day_key = _day_key_from_record(rec)
+    if rec.get("skip_daily_top_wins"):
+        pass
+    else:
+        shot = rec.get("win_screenshot")
+        qualifies = profit_bb > DAILY_BIG_HAND_MIN_BB and profit_chips > 0
+        # Real big wins used to set dashboard_screenshot too; only hide
+        # captures that are not a qualifying daily big hand.
+        test_capture = bool(rec.get("dashboard_screenshot"))
+        if shot and _screenshot_data_url(str(shot)) and (
+            qualifies or test_capture
+        ):
+            hist = rec.get("hand_history")
+            report.big_wins.append(
+                BigWinHand(
+                    day=day_key,
+                    profit_bb=profit_bb,
+                    profit_chips=profit_chips,
+                    hand_max_pot=float(rec.get("hand_max_pot") or 0.0),
+                    hand_number=rec.get("hand_number"),
+                    hand_history=str(hist) if hist else None,
+                    win_screenshot=str(shot),
+                    log_seq=log_seq,
+                    dashboard_test_capture=test_capture,
                 )
+            )
 
     return found_default
 
