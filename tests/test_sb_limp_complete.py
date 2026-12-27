@@ -51,6 +51,28 @@ def test_sb_limp_half_bb_calls_54s(monkeypatch):
     assert "sb_limp_complete_call" in act.reason
 
 
+def test_sb_limp_half_bb_calls_offsuit_connector(monkeypatch):
+    monkeypatch.setattr(
+        "src.decision.pairs_ak_strategy._load_table_layout",
+        lambda _snap: TableLayout8(button_anchor=2),
+    )
+    snap = _sb_limp_to_act(hole=["7h", "6d"])
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.CALL
+    assert act.reason == "sb_limp_complete_call_76o"
+
+
+def test_sb_limp_half_bb_folds_43o(monkeypatch):
+    monkeypatch.setattr(
+        "src.decision.pairs_ak_strategy._load_table_layout",
+        lambda _snap: TableLayout8(button_anchor=2),
+    )
+    snap = _sb_limp_to_act(hole=["4h", "3d"])
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.FOLD
+    assert act.reason == "pairs_ak_fold_out_of_range"
+
+
 def test_sb_limp_half_bb_folds_trash(monkeypatch):
     monkeypatch.setattr(
         "src.decision.pairs_ak_strategy._load_table_layout",

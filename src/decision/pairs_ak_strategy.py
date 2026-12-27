@@ -37,6 +37,7 @@ from src.poker.hand_eval import (
     river_boat_outs,
     speculative_combo_draw_outs,
     has_set_on_board,
+    clean_set_mine_outs,
     hero_one_card_board_trips,
     hero_pocket_overpair,
     hero_flush_blocker_tier,
@@ -67,6 +68,7 @@ from src.state.hand_state import HandSnapshot
 from src.strategy.pairs_ak_ranges import (
     AK_HANDS,
     AQO_HANDS,
+    PLAYABLE,
     PREMIUM_PAIRS,
     SHORT_JAM_MAX_COMMIT_MULTIPLIER,
     SHORT_JAM_PREFLOP_CALL,
@@ -1131,6 +1133,14 @@ def _mine_pair_set_odds_call_ok(snapshot: HandSnapshot) -> bool:
         return False
     if not _bet_lte_33_pot(snapshot):
         return False
+    if (
+        clean_set_mine_outs(
+            hole_cards=snapshot.hero_hole_cards,
+            board_cards=snapshot.board_cards,
+        )
+        <= 0
+    ):
+        return False
     return _preflop_implied_call_ok(
         snapshot, multiplier=_MINE_PAIR_POSTFLOP_SET_ODDS
     )
@@ -1667,6 +1677,42 @@ def _decide_sb_limped_cheap_complete(snapshot: HandSnapshot) -> Action | None:
         return Action(ActionKind.CALL, f"sb_limp_complete_call_{key}")
     if _can_check(snapshot):
         return Action(ActionKind.CHECK, f"sb_limp_complete_check_{key}")
+    return None
+
+
+def _btn_unraised_limp_spot(snapshot: HandSnapshot) -> bool:
+    """BTN facing ~1 bb after limps; not when anyone has raised, and not first-in."""
+    if snapshot.street != "preflop":
+        return False
+    bb_size = infer_bb_size(snapshot)
+    if bb_size is None or bb_size < 0.01:
+        return False
+    if voluntary_raise_present(snapshot, bb_size=bb_size):
+        return False
+    if count_limpers(snapshot, bb_size=bb_size) < 1:
+        return False
+    layout = _load_table_layout(snapshot)
+    if hero_position_8max_with_fallback(snapshot, layout) != "BTN":
+        return False
+    to_call = snapshot.to_call or 0.0
+    if to_call <= 0.01:
+        return False
+    return to_call <= bb_size + 0.08
+
+
+def _decide_btn_limp_same_as_sb(snapshot: HandSnapshot) -> Action | None:
+    """BTN limps the same complete range SB uses in a limped pot."""
+    if not _btn_unraised_limp_spot(snapshot):
+        return None
+    key = hole_cards_key(snapshot.hero_hole_cards)
+    if key in PLAYABLE:
+        return None
+    if not sb_limped_complete_call_shape(key):
+        return None
+    if _facing_bet(snapshot):
+        return Action(ActionKind.CALL, f"btn_limp_call_{key}")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, f"btn_limp_check_{key}")
     return None
 
 
@@ -2332,6 +2378,9 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
             sb_complete = _decide_sb_limped_cheap_complete(snapshot)
             if sb_complete is not None:
                 return sb_complete
+            btn_limp = _decide_btn_limp_same_as_sb(snapshot)
+            if btn_limp is not None:
+                return btn_limp
             bb_min_open = _decide_bb_min_open_call(snapshot)
             if bb_min_open is not None:
                 return bb_min_open

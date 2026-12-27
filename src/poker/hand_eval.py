@@ -32,6 +32,47 @@ def has_set_on_board(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     return pr in _board_ranks(board_cards)
 
 
+_SET_MINE_RANK_FACE = {
+    10: "10",
+    11: "J",
+    12: "Q",
+    13: "K",
+    14: "A",
+}
+_SET_MINE_SUITS = ("s", "h", "d", "c")
+
+
+def _card_key(card: str) -> tuple[int, str] | None:
+    rank = card_rank(card)
+    if rank is None or len(card.strip()) < 2:
+        return None
+    return rank, card.strip()[-1].lower()
+
+
+def clean_set_mine_outs(*, hole_cards: list[str], board_cards: list[str]) -> int:
+    """Remaining pair cards that make a set without completing a board one-liner."""
+    from src.poker.board_texture import card_completes_board_one_line
+
+    pr = pocket_pair_rank(hole_cards)
+    if pr is None:
+        return 0
+    seen = {
+        key
+        for c in hole_cards + board_cards
+        if (key := _card_key(c)) is not None
+    }
+    face = _SET_MINE_RANK_FACE.get(pr, str(pr))
+    outs = 0
+    for suit in _SET_MINE_SUITS:
+        if (pr, suit) in seen:
+            continue
+        card = f"{face}{suit}"
+        if card_completes_board_one_line(card, board_cards):
+            continue
+        outs += 1
+    return outs
+
+
 def hero_pocket_overpair(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     """Pocket pair above all board ranks and not a set."""
     pr = pocket_pair_rank(hole_cards)

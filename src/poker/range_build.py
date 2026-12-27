@@ -66,6 +66,15 @@ def suited_connectors_at_least(low_rank: str) -> frozenset[str]:
     return frozenset(out)
 
 
+def offsuit_connectors_at_least(low_rank: str) -> frozenset[str]:
+    """Offsuit connectors from low_rank–(low_rank+1)o up through AKo (e.g. low_rank 4 → 54o+)."""
+    start = _ix(low_rank)
+    out: set[str] = set()
+    for j in range(start, 12):
+        out.add(f"{RANKS[j + 1]}{RANKS[j]}o")
+    return frozenset(out)
+
+
 def suited_one_gappers_at_least_hand(high_rank: str, low_rank: str) -> frozenset[str]:
     """Suited one-gappers at least as strong as high_rank–low_rank (e.g. QTs → QTs, KTs, AQs)."""
     need_hi = _ix(high_rank)

@@ -39,8 +39,12 @@ class TeamConfig:
     partner_username: str = ""
     partner_seat_offset: int = 4
     open_to_bb: float = 4.0
+    fold_to_open_bb: float = 3.0
     squeeze_pct_pot: int = 50
     premium_reraise_pct_pot: int = 75
+    pair_implied_odds: float = 12.0
+    blocked_pair_odds: float = 25.0
+    blocked_draw_multiplier: float = 1.0
     require_partner_name: bool = True
     allow_any_offset: bool = True
     strict_hero_name: bool = True
@@ -62,8 +66,12 @@ class TeamConfig:
             partner_username=str(mine.get("partner", "")),
             partner_seat_offset=int(data.get("partner_seat_offset", 4)),
             open_to_bb=float(data.get("open_to_bb", 4.0)),
+            fold_to_open_bb=float(data.get("fold_to_open_bb", 3.0)),
             squeeze_pct_pot=int(data.get("squeeze_pct_pot", 50)),
             premium_reraise_pct_pot=int(data.get("premium_reraise_pct_pot", 75)),
+            pair_implied_odds=float(data.get("pair_implied_odds", 12.0)),
+            blocked_pair_odds=float(data.get("blocked_pair_odds", 25.0)),
+            blocked_draw_multiplier=float(data.get("blocked_draw_multiplier", 1.0)),
             require_partner_name=bool(data.get("require_partner_name", True)),
             allow_any_offset=bool(data.get("allow_any_offset", True)),
             strict_hero_name=bool(data.get("strict_hero_name", True)),
@@ -228,6 +236,149 @@ def _acted_first(snapshot: HandSnapshot, partner: SeatSnapshot, bb: float) -> st
     return "hero"
 
 
+def _rank_of(card: str) -> int | None:
+    from src.poker.hand_strength import card_rank
+
+    return card_rank(card)
+
+
+def _is_pocket_pair(key: str | None) -> bool:
+    return bool(key) and len(key) == 2 and key[0] == key[1]
+
+
+def _pair_blocked_override(
+    snapshot: HandSnapshot, peer: list[str] | None, team: TeamConfig
+) -> Action | None:
+    """Fold small pairs whose set odds the partner has cut. None = normal rules."""
+    if snapshot.street != "preflop" or peer is None:
+        return None
+    hero_key = hole_cards_key(snapshot.hero_hole_cards)
+    if not _is_pocket_pair(hero_key) or hero_key in PREMIUM_KEYS:
+        return None
+    peer_key = hole_cards_key(peer)
+    if peer_key == hero_key:
+        return Action(ActionKind.FOLD, f"team_same_pair_{hero_key}")
+    hero_rank = _rank_of(snapshot.hero_hole_cards[0])
+    if hero_rank is None or not any(_rank_of(c) == hero_rank for c in peer):
+        return None
+    to_call = snapshot.to_call or 0.0
+    if to_call <= 0.01:
+        return None
+    from src.decision.pairs_ak_strategy import _implied_win_pool
+
+    need = to_call * team.blocked_pair_odds
+    if need <= _implied_win_pool(snapshot, to_call) + 0.05:
+        return None
+    return Action(ActionKind.FOLD, f"team_pair_blocked_{hero_key}")
+
+
+def _has_five_run(ranks: set[int]) -> bool:
+    for low in range(2, 11):
+        if all(x in ranks for x in range(low, low + 5)):
+            return True
+    return all(x in ranks for x in (14, 2, 3, 4, 5))
+
+
+def _straight_out_ranks(hole: list[str], board: list[str]) -> set[int]:
+    """Ranks that complete a straight with what is already visible."""
+    from src.poker.hand_strength import card_rank
+
+    have = {card_rank(c) for c in hole} | {card_rank(c) for c in board}
+    have.discard(None)
+    outs: set[int] = set()
+    for rank in range(2, 15):
+        if rank in have:
+            continue
+        if _has_five_run(have | {rank}):
+            outs.add(rank)
+    return outs
+
+
+def _dead_outs(hole: list[str], board: list[str], peer: list[str]) -> int:
+    """Partner cards sitting on hero's live draw outs."""
+    from src.poker.hand_strength import card_rank
+
+    board_ranks = {card_rank(c) for c in board}
+    board_suits = [c.strip()[-1:].lower() for c in board]
+    hole_suits = [c.strip()[-1:].lower() for c in hole]
+    hole_ranks = {card_rank(c) for c in hole}
+    flush_draw = any(
+        hole_suits.count(s) >= 2 and board_suits.count(s) == 2 for s in set(hole_suits)
+    )
+    straight_ranks = _straight_out_ranks(hole, board)
+    dead = 0
+    for card in peer:
+        rank = card_rank(card)
+        suit = card.strip()[-1:].lower()
+        if (
+            flush_draw
+            and suit in hole_suits
+            and rank not in board_ranks
+            and rank not in hole_ranks
+        ):
+            dead += 1
+            continue
+        if rank in straight_ranks:
+            dead += 1
+            continue
+        if rank in hole_ranks or rank in board_ranks:
+            dead += 1
+    return dead
+
+
+def _hit_probability(cards_to_come: int, outs: int, unseen: int) -> float:
+    """Chance of hitting at least one out over the remaining cards."""
+    if outs <= 0 or unseen <= 0 or cards_to_come <= 0:
+        return 0.0
+    miss = 1.0
+    for i in range(cards_to_come):
+        remaining = unseen - i
+        if remaining <= 0:
+            break
+        miss *= max(0.0, (remaining - outs) / remaining)
+    return 1.0 - miss
+
+
+def _draw_blocked_override(
+    snapshot: HandSnapshot, peer: list[str] | None, team: TeamConfig
+) -> Action | None:
+    """Corrected draw odds when the partner holds hero's outs. None = normal rules."""
+    if snapshot.street not in ("flop", "turn") or peer is None:
+        return None
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if len(hole) < 2 or not board:
+        return None
+    to_call = snapshot.to_call or 0.0
+    if to_call <= 0.01:
+        return None
+    from src.decision import pairs_ak_strategy as pa
+    from src.strategy.pairs_ak_ranges import SPEC_DRAW_ODDS_STRICTNESS
+
+    outs_fn = getattr(pa, "speculative_combo_draw_outs", None)
+    if outs_fn is None:
+        return None
+    outs = outs_fn(hole_cards=hole, board_cards=board)
+    cards_to_come = 2 if len(board) == 3 else 1
+    boat_fn = getattr(pa, "river_boat_outs", None)
+    if boat_fn is not None:
+        outs += boat_fn(hole_cards=hole, board_cards=board)
+    if outs <= 0:
+        return None
+    dead = _dead_outs(hole, board, peer)
+    if dead <= 0:
+        return None
+    unseen = (47 if len(board) == 3 else 46) - dead
+    effective = max(0, outs - dead)
+    p = _hit_probability(cards_to_come, effective, unseen)
+    if p <= 0.0:
+        return Action(ActionKind.FOLD, f"team_draw_blocked_{outs}to{effective}")
+    pool = pa._implied_win_pool(snapshot, to_call)
+    need = (to_call / p) * SPEC_DRAW_ODDS_STRICTNESS * team.blocked_draw_multiplier
+    if pool + 0.05 >= need:
+        return None
+    return Action(ActionKind.FOLD, f"team_draw_blocked_{outs}to{effective}")
+
+
 def _role_for_hand(
     snapshot: HandSnapshot,
     partner: SeatSnapshot,
@@ -243,7 +394,7 @@ def _role_for_hand(
     peer_premium = hole_cards_key(peer) in PREMIUM_KEYS
     if not (team.force_premium or premium_hand or peer_premium):
         return None, "team_no_premium"
-    if team.force_premium or (premium_hand and peer_premium):
+    if team.force_premium:
         hero_score = _score(snapshot.hero_hole_cards)
         peer_score = _score(peer)
         if hero_score == peer_score:
@@ -252,6 +403,9 @@ def _role_for_hand(
             hero_premium = hero_score > peer_score
         if not hero_premium:
             return "aggressor", "team_aggressor_lower"
+    elif premium_hand and peer_premium:
+        if _acted_first(snapshot, partner, bb) == "hero":
+            return "aggressor", "team_aggressor_both_premium"
     elif not premium_hand:
         return "aggressor", "team_aggressor_partner_premium"
     if _hero_raised(snapshot, bb):
@@ -303,6 +457,30 @@ def _postflop_qq_vs_ak(snapshot: HandSnapshot, peer: list[str]) -> Action | None
     return None
 
 
+def _max_other_bet(snapshot: HandSnapshot, partner: SeatSnapshot) -> float:
+    """Largest wager from anyone other than hero and the partner."""
+    best = 0.0
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded or seat.is_hero:
+            continue
+        if seat.anchor == partner.anchor:
+            continue
+        best = max(best, seat.street_bet or 0.0)
+    return best
+
+
+def _max_other_bet(snapshot: HandSnapshot, partner: SeatSnapshot) -> float:
+    """Largest wager from anyone other than hero and the partner."""
+    best = 0.0
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded or seat.is_hero:
+            continue
+        if seat.anchor == partner.anchor:
+            continue
+        best = max(best, seat.street_bet or 0.0)
+    return best
+
+
 def _aggressor(
     snapshot: HandSnapshot,
     partner: SeatSnapshot,
@@ -324,6 +502,10 @@ def _aggressor(
         return _raise_to_bb(snapshot, bb, team, f"{role_reason}_open_4bb")
     if _partner_at_bb(partner, bb):
         return Action(ActionKind.FOLD, f"{role_reason}_fold_to_raise")
+    if _max_other_bet(snapshot, partner) >= bb * team.fold_to_open_bb - 0.01:
+        return Action(ActionKind.FOLD, f"{role_reason}_fold_to_open")
+    if _max_other_bet(snapshot, partner) >= bb * team.fold_to_open_bb - 0.01:
+        return Action(ActionKind.FOLD, f"{role_reason}_fold_to_open")
     return _raise_pct(snapshot, team.squeeze_pct_pot, f"{role_reason}_squeeze_{raiser}")
 
 
@@ -367,6 +549,9 @@ def decide_team_preflop(
             special = _postflop_qq_vs_ak(snapshot, peer)
             if special is not None:
                 return special
+            draw = _draw_blocked_override(snapshot, peer, team)
+            if draw is not None:
+                return draw
         return _fallback(snapshot, fallback, "team_postflop")
     if not _hero_name_ok(snapshot, team):
         return _fallback(snapshot, fallback, "team_hero_name_mismatch")
@@ -383,6 +568,9 @@ def decide_team_preflop(
     if role is None:
         if role_reason == "team_wait_peer":
             return Action(ActionKind.NONE, "team_wait_peer")
+        override = _pair_blocked_override(snapshot, peer, team)
+        if override is not None:
+            return override
         return _fallback(snapshot, fallback, role_reason)
     if role == "continue":
         return Action(ActionKind.CALL, role_reason)

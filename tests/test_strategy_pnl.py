@@ -16,25 +16,25 @@ def test_aggregate_hand_pnl_by_strategy():
             "event": "hand_pnl",
             "strategy": "pairs_Axs_54s+",
             "hand_number": 1,
-            "profit_chips": 4.0,
+            "profit_chips": 1.0,
             "profit_bb": 2.0,
-            "bb_size": 2.0,
+            "bb_size": 0.5,
         },
         {
             "event": "hand_pnl",
             "strategy": "pairs_Axs_54s+",
             "hand_number": 2,
-            "profit_chips": -2.0,
+            "profit_chips": -0.5,
             "profit_bb": -1.0,
-            "bb_size": 2.0,
+            "bb_size": 0.5,
         },
         {
             "event": "hand_pnl",
             "strategy": "simple_preflop",
             "hand_number": 3,
-            "profit_chips": 6.0,
+            "profit_chips": 1.5,
             "profit_bb": 3.0,
-            "bb_size": 2.0,
+            "bb_size": 0.5,
         },
     ]
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
@@ -96,6 +96,37 @@ def test_legacy_pairs_ak_merges_into_canonical_name():
     row = report.strategies["pairs_Axs_54s+"]
     assert row.hands == 2
     assert row.profit_bb == 3.0
+
+
+def test_fake_money_bb2_hands_are_excluded():
+    lines = [
+        {"event": "session_start", "strategy": "team_bobbymack"},
+        {
+            "event": "hand_pnl",
+            "strategy": "team_bobbymack",
+            "profit_chips": 87.0,
+            "profit_bb": 43.5,
+            "bb_size": 2.0,
+        },
+        {
+            "event": "hand_pnl",
+            "strategy": "team_bobbymack",
+            "profit_chips": -1.89,
+            "profit_bb": -3.78,
+            "bb_size": 0.5,
+        },
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+        for row in lines:
+            f.write(json.dumps(row) + "\n")
+        path = Path(f.name)
+
+    report = aggregate_strategy_pnl(path)
+    row = report.strategies["team_bobbymack"]
+    assert report.hand_pnl_rows == 1
+    assert row.hands == 1
+    assert row.profit_bb == -3.78
+    assert row.profit_chips == -1.89
 
 
 def test_discover_watch_logs_includes_team_jsonl(tmp_path):

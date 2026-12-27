@@ -24,7 +24,9 @@ def normalize_strategy_for_stats(strategy: str) -> str:
     return strategy_log_name(strategy)
 
 
-TEAM_ACCOUNTS = frozenset({"team_bobbymack", "team_johnbowerisanit"})
+TEAM_ACCOUNTS = frozenset(
+    {"team_bobbymack", "team_johnbowerisanit", "team_vishy", "team_robjungle"}
+)
 
 
 def team_account(strategy: str) -> str | None:

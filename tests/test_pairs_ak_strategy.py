@@ -1729,6 +1729,44 @@ def test_mine_pair_overpair_demoted_on_overcard_and_trivial_river_call():
     assert river_act.kind == ActionKind.FOLD
     assert river_act.reason == "mine_pair_demoted_fold_set_odds"
 
+    dirty_straight = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=30.0,
+        hero_to_act=True,
+        to_call=5.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["5h", "5d"],
+        board_cards=["6s", "7d", "8c", "9h"],
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=100.0, street_bet=5.0),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=90.0, is_hero=True),
+        },
+    )
+    dirty_straight_act = decide_pairs_ak_strategy(dirty_straight)
+    assert dirty_straight_act.kind == ActionKind.FOLD
+    assert dirty_straight_act.reason == "mine_pair_demoted_fold_set_odds"
+
+    dirty_flush = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=30.0,
+        hero_to_act=True,
+        to_call=5.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["5c", "5d"],
+        board_cards=["Ah", "Kh", "Qh", "Jh"],
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=100.0, street_bet=5.0),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=90.0, is_hero=True),
+        },
+    )
+    dirty_flush_act = decide_pairs_ak_strategy(dirty_flush)
+    assert dirty_flush_act.kind == ActionKind.CALL
+    assert dirty_flush_act.reason == "mine_pair_demoted_call_set_odds"
+
     trivial = HandSnapshot(
         street="river",
         board_card_count=5,

@@ -32,6 +32,8 @@ DAILY_BIG_HAND_MIN_BB = 20.0
 # Chrome / Brave / Private tables: 100 chip buy-in, ~80 chip top-up rebuy.
 TABLE_BUY_IN_CHIPS = 100.0
 TABLE_REBUY_CHIPS = 80.0
+# Play-money table posted BB 2; real-money sessions use smaller blinds.
+FAKE_MONEY_BB_SIZE = 2.0
 
 from src.strategy.strategy_names import (
     is_pairs_axs_54s_plus,
@@ -256,8 +258,20 @@ def _screenshot_data_url(relative_path: str | None) -> str | None:
     data = path.read_bytes()
     if len(data) > _SCREENSHOT_EMBED_MAX_BYTES:
         return None
-    encoded = base64.b64encode(data).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+
+        img = Image.open(BytesIO(data)).convert("RGB")
+        img.thumbnail((960, 960))
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=72, optimize=True)
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{encoded}"
+    except Exception:
+        encoded = base64.b64encode(data).decode("ascii")
+        return f"data:image/png;base64,{encoded}"
 
 
 def _attach_hand_history_from_hand_end(records: list[dict[str, Any]]) -> None:
@@ -295,6 +309,15 @@ def discover_watch_logs(runs_dir: Path) -> list[Path]:
     paths = list(runs_dir.glob("dom_watch*.jsonl"))
     paths.extend(runs_dir.glob("team_*.jsonl"))
     return sorted(set(paths))
+
+
+def _skip_fake_money_hand(rec: dict[str, Any]) -> bool:
+    """Drop the BB=2 play-money game from dashboard P&L."""
+    try:
+        bb = float(rec.get("bb_size") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return abs(bb - FAKE_MONEY_BB_SIZE) < 0.01
 
 
 def _sanitize_logged_hand_pnl(rec: dict[str, Any]) -> tuple[float, float]:
@@ -384,6 +407,8 @@ def _apply_hand_pnl_record(
     if rec.get("event") == "top_up":
         return found_default
     if rec.get("event") != "hand_pnl":
+        return found_default
+    if _skip_fake_money_hand(rec):
         return found_default
 
     report.hand_pnl_rows += 1

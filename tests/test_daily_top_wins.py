@@ -207,7 +207,9 @@ def test_daily_top_wins_embeds_screenshot_data_url(tmp_path, monkeypatch):
 
     url = report.daily_top_wins()["2026-12-25"][0]["screenshot_data_url"]
     assert url is not None
-    assert url.startswith("data:image/png;base64,")
+    assert url.startswith("data:image/jpeg;base64,") or url.startswith(
+        "data:image/png;base64,"
+    )
 
 
 def test_team_big_win_screenshot_lists_with_pairs_default(tmp_path, monkeypatch):

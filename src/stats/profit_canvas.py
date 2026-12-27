@@ -145,7 +145,7 @@ def update_canvas_live_snapshot(
 
     def _inject(_match: re.Match[str]) -> str:
         return (
-            f"{LIVE_START}\nexport const STRATEGY_PNL_LIVE = {payload};\n"
+            f"{LIVE_START}\nexport const STRATEGY_PNL_LIVE: PnlDashboardData = {payload};\n"
             f"{LIVE_END}"
         )
 
@@ -210,7 +210,7 @@ def update_canvas_embed(
 
     def _inject(_match: re.Match[str]) -> str:
         return (
-            f"{DATA_START}\nexport const STRATEGY_PNL_DATA = {payload};\n"
+            f"{DATA_START}\nexport const STRATEGY_PNL_DATA: PnlDashboardData = {payload};\n"
             f"{DATA_END}"
         )
 

@@ -10,6 +10,7 @@ from src.poker.range_build import (
     all_pairs,
     pairs_at_least,
     pairs_between,
+    offsuit_connectors_at_least,
     suited_aces,
     suited_connectors_at_least,
     suited_one_gappers_at_least_hand,
@@ -43,14 +44,20 @@ PLAYABLE: frozenset[str] = union(
     SMALL_PAIRS, PREMIUM_PAIRS, AK_HANDS, AQO_HANDS, SPECULATIVE_SUITED
 )
 
-# SB complete (~½ bb) in a limped pot, and BB defend vs a 2bb min-open.
+# SB complete (~½ bb) in a limped pot, and BTN overlimp of that same range.
 # Facing a larger raise, use normal defend / odds.
 SB_LIMPED_COMPLETE_CALL: frozenset[str] = union(
+    suited_connectors_at_least("4"),
+    offsuit_connectors_at_least("4"),
+    suited_one_gappers_at_least_hand("6", "4"),
+    all_broadway_combos(),
+)
+# BB defend vs a 2bb min-open stays on the previous complete set.
+BB_MIN_OPEN_CALL: frozenset[str] = union(
     suited_connectors_at_least("4"),
     suited_one_gappers_at_least_hand("6", "4"),
     all_broadway_combos(),
 )
-BB_MIN_OPEN_CALL: frozenset[str] = SB_LIMPED_COMPLETE_CALL
 
 
 def sb_limped_complete_call_shape(key: str | None) -> bool:

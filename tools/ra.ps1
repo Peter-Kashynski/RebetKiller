@@ -30,7 +30,9 @@ $logs = @(
     "runs\dom_watch_brave.jsonl",
     "runs\dom_watch_brave_private.jsonl",
     "runs\dom_watch_vivaldi.jsonl",
-    "runs\dom_watch_edge.jsonl"
+    "runs\dom_watch_edge.jsonl",
+    "runs\team_bobbymack.jsonl",
+    "runs\team_johnbowerisanit.jsonl"
 )
 foreach ($log in $logs) {
     Stop-RebetBotLog -LogPath $log

@@ -77,6 +77,7 @@ def test_sb_range_includes_broadway_connectors_and_one_gappers():
     assert bb_min_open_call_shape("KJo")
     assert not bb_min_open_call_shape("72o")
     assert not bb_min_open_call_shape("Q5o")
+    assert not bb_min_open_call_shape("76o")
 
 
 def test_bb_min_open_calls_broadway(monkeypatch):
@@ -108,6 +109,16 @@ def test_bb_min_open_folds_trash(monkeypatch):
         lambda _snap: TableLayout8(button_anchor=2),
     )
     act = decide_pairs_ak_strategy(_bb_vs_open(hole=["7h", "2d"]))
+    assert act.kind == ActionKind.FOLD
+    assert act.reason == "pairs_ak_fold_out_of_range"
+
+
+def test_bb_min_open_still_folds_offsuit_connector(monkeypatch):
+    monkeypatch.setattr(
+        "src.decision.pairs_ak_strategy._load_table_layout",
+        lambda _snap: TableLayout8(button_anchor=2),
+    )
+    act = decide_pairs_ak_strategy(_bb_vs_open(hole=["7h", "6d"]))
     assert act.kind == ActionKind.FOLD
     assert act.reason == "pairs_ak_fold_out_of_range"
 

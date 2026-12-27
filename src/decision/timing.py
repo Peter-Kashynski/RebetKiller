@@ -17,6 +17,8 @@ HUMAN_DELAY_STRATEGIES: frozenset[str] = frozenset(
         "pairs_Axs_54s+",
         "team_bobbymack",
         "team_johnbowerisanit",
+        "team_vishy",
+        "team_robjungle",
     }
 )
 
@@ -33,7 +35,7 @@ def human_act_delay_s(
 ) -> float:
     """Street-timed delays; preflop fold is snap, preflop call/raise uses full preflop pause."""
     if street == "preflop":
-        if strategy in ("team_bobbymack", "team_johnbowerisanit"):
+        if strategy is not None and strategy.startswith("team_"):
             if kind == ActionKind.FOLD:
                 return random.uniform(0.6, 1.4)
             return random.uniform(1.2, 2.6)

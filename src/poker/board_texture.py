@@ -164,3 +164,38 @@ def four_flush_on_board_of_suit(board_cards: list[str], suit: str) -> bool:
         if len(c) >= 2 and c.strip()[-1].lower() == suit:
             n += 1
     return n >= 4
+
+
+def _card_suit(card: str) -> str | None:
+    s = card.strip()
+    if len(s) < 2:
+        return None
+    return s[-1].lower()
+
+
+def board_completed_flush(board_cards: list[str]) -> bool:
+    """True when five board cards share one suit."""
+    if len(board_cards) < 5:
+        return False
+    suits = [_card_suit(c) for c in board_cards]
+    if any(s is None for s in suits):
+        return False
+    return len(set(suits)) == 1
+
+
+def board_completed_straight(board_cards: list[str]) -> bool:
+    """True when five board cards make a straight, including the wheel."""
+    ranks = _board_ranks(board_cards)
+    if len(board_cards) < 5 or len(set(ranks)) < 5:
+        return False
+    uniq = set(ranks)
+    if uniq == {14, 2, 3, 4, 5}:
+        return True
+    ordered = sorted(uniq)
+    return ordered[-1] - ordered[0] == 4 and len(ordered) == 5
+
+
+def card_completes_board_one_line(card: str, board_cards: list[str]) -> bool:
+    """True when this card finishes a board flush or board straight."""
+    new_board = list(board_cards) + [card]
+    return board_completed_flush(new_board) or board_completed_straight(new_board)

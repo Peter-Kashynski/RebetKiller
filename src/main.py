@@ -798,6 +798,8 @@ def main(argv: list[str] | None = None) -> int:
             "pairs_ak",
             "team_bobbymack",
             "team_johnbowerisanit",
+            "team_vishy",
+            "team_robjungle",
         ),
         default="check_down",
         help=(

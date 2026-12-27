@@ -1,1 +1,1 @@
-& "$PSScriptRoot\run_bot_vivaldi.ps1"
+& "$PSScriptRoot\run_bot_team_vishy.ps1"
