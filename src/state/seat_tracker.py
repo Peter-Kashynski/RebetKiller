@@ -25,7 +25,6 @@ def infer_preflop_bb(seats: dict[str, SeatSnapshot]) -> float | None:
         s.street_bet
         for s in seats.values()
         if s.occupied
-        and not s.folded
         and s.street_bet is not None
         and s.street_bet > 0
     ]

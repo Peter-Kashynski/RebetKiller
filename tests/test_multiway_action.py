@@ -34,6 +34,17 @@ def test_infer_preflop_bb_not_current_raise_level():
     assert infer_preflop_bb(seats) == 2.0
 
 
+def test_infer_preflop_bb_folded_blinds_still_posted():
+    seats = {
+        "1": SeatSnapshot("1", True, street_bet=2.4, is_hero=True),
+        "3": SeatSnapshot("3", True, street_bet=20.0),
+        "4": SeatSnapshot("4", True, street_bet=0.3, folded=True),
+        "5": SeatSnapshot("5", True, street_bet=0.6, folded=True),
+        "6": SeatSnapshot("6", True, street_bet=0.6, folded=True),
+    }
+    assert infer_preflop_bb(seats) == 0.6
+
+
 def test_preflop_raise_to_6_over_bb_is_raise():
     assert (
         classify_street_bet_action(

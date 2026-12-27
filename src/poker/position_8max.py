@@ -450,6 +450,51 @@ def open_has_caller(snapshot: HandSnapshot, *, bb_size: float) -> bool:
     return False
 
 
+_PLAUSIBLE_BB_SIZES = (
+    0.1,
+    0.2,
+    0.25,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.8,
+    1.0,
+    1.5,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    5.0,
+    10.0,
+)
+
+
+def _is_plausible_bb(amount: float) -> bool:
+    return any(abs(amount - bb) <= 0.02 for bb in _PLAUSIBLE_BB_SIZES)
+
+
+def _bb_from_open_vs_3bet_posts(
+    snapshot: HandSnapshot, open_or_bb: float, three_bet_or_open: float
+) -> float | None:
+    """Blinds gone: 2.4 and 20 is open+3bet, not BB+open, when 2.4 is not a real BB."""
+    if three_bet_or_open <= open_or_bb + 0.05:
+        return None
+    hero = next((s for s in snapshot.seats.values() if s.is_hero), None)
+    if hero is None:
+        return None
+    hb = hero.street_bet or 0.0
+    if abs(hb - open_or_bb) > 0.03:
+        return None
+    if _is_plausible_bb(open_or_bb):
+        return None
+    for mult in (4.0, 3.0, 3.5, 2.5, 2.0):
+        cand = round(open_or_bb / mult, 2)
+        if _is_plausible_bb(cand) and cand + 0.05 < open_or_bb:
+            return cand
+    return None
+
+
 def infer_bb_size(snapshot: HandSnapshot) -> float:
     from src.state.seat_tracker import infer_preflop_bb
 
@@ -467,6 +512,10 @@ def infer_bb_size(snapshot: HandSnapshot) -> float:
     if len(bets) == 1:
         return bets[0]
 
+    # Folded SB/BB chips still in front (e.g. 0.3, 0.6, 2.4, 20) — BB is the blind.
+    if len(bets) >= 3 and bets[0] * 2 >= bets[1] - 0.02:
+        return bets[1]
+
     tracked = infer_preflop_bb(snapshot.seats)
     if tracked is not None and tracked + 0.05 < bets[0]:
         # Blind ladder visible (e.g. 2, 6, 10) — smallest post is BB.
@@ -481,6 +530,11 @@ def infer_bb_size(snapshot: HandSnapshot) -> float:
             cand = a / mult
             if 0.25 <= cand <= 5.0:
                 return cand
+    recovered = (
+        _bb_from_open_vs_3bet_posts(snapshot, a, b) if len(bets) == 2 else None
+    )
+    if recovered is not None:
+        return recovered
     # Two smallest posts are usually SB+BB (no open yet).
     if b <= a * 2.5 + 0.05:
         return max(a, b)

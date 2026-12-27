@@ -1661,13 +1661,54 @@ def test_mine_pair_overpair_demoted_on_overcard_and_trivial_river_call():
         hero_hole_cards=["2d", "2h"],
         board_cards=["Qh", "5h", "Td"],
         seats={
-            "1": SeatSnapshot(anchor="1", occupied=True, stack=80.0, street_bet=5.0),
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=100.0, street_bet=5.0),
             "2": SeatSnapshot(anchor="2", occupied=True, stack=90.0, is_hero=True),
         },
     )
     deep_act = decide_pairs_ak_strategy(deep)
     assert deep_act.kind == ActionKind.CALL
     assert deep_act.reason == "mine_pair_demoted_call_set_odds"
+
+    too_big = HandSnapshot(
+        street="flop",
+        board_card_count=3,
+        pot=30.0,
+        hero_to_act=True,
+        to_call=12.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["2d", "2h"],
+        board_cards=["Qh", "5h", "Td"],
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=80.0, street_bet=12.0),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=90.0, is_hero=True),
+        },
+    )
+    too_big_act = decide_pairs_ak_strategy(too_big)
+    assert too_big_act.kind == ActionKind.FOLD
+    assert too_big_act.reason == "mine_pair_demoted_fold_set_odds"
+
+    paired_turn = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=9.0,
+        hero_to_act=True,
+        to_call=4.5,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        hero_hole_cards=["3s", "3h"],
+        board_cards=["2c", "6s", "7c", "7h"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=34.18, street_bet=4.5, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=30.39, is_hero=True),
+            "3": SeatSnapshot(anchor="3", occupied=True, stack=27.5, is_hero=False),
+        },
+    )
+    paired_act = decide_pairs_ak_strategy(paired_turn)
+    assert paired_act.kind == ActionKind.FOLD
+    assert paired_act.reason == "mine_pair_demoted_fold_set_odds"
 
     river = HandSnapshot(
         street="river",
@@ -1877,6 +1918,95 @@ def test_aqo_fold_big_3bet_call_small():
         },
     )
     assert decide_pairs_ak_strategy(fold_big).kind == ActionKind.FOLD
+
+
+def test_aqo_folds_33bb_3bet_after_open_when_blinds_folded():
+    """Live: open 2.4 (4bb), 3-bet to 20; folded SB/BB still show 0.3/0.6."""
+    from src.poker.position_8max import infer_bb_size
+
+    snap = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=23.9,
+        hero_to_act=True,
+        to_call=17.6,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        hero_street_bet=2.4,
+        hero_hole_cards=["Ah", "Qd"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1",
+                occupied=True,
+                stack=98.82,
+                street_bet=2.4,
+                is_hero=True,
+            ),
+            "2": SeatSnapshot(
+                anchor="2", occupied=True, stack=221.03, folded=True
+            ),
+            "3": SeatSnapshot(
+                anchor="3", occupied=True, stack=98.87, street_bet=20.0
+            ),
+            "4": SeatSnapshot(
+                anchor="4",
+                occupied=True,
+                stack=79.7,
+                street_bet=0.3,
+                folded=True,
+            ),
+            "5": SeatSnapshot(
+                anchor="5",
+                occupied=True,
+                stack=97.0,
+                street_bet=0.6,
+                folded=True,
+            ),
+            "6": SeatSnapshot(
+                anchor="6",
+                occupied=True,
+                stack=29.66,
+                street_bet=0.6,
+                folded=True,
+            ),
+        },
+    )
+    assert infer_bb_size(snap) == 0.6
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.FOLD
+    assert "aqo_fold_vs_big_3bet" in act.reason
+
+
+def test_aqo_folds_3bet_to_20_when_blind_chips_cleared():
+    from src.poker.position_8max import infer_bb_size
+
+    snap = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=23.9,
+        hero_to_act=True,
+        to_call=17.6,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        hero_street_bet=2.4,
+        hero_hole_cards=["Ah", "Qd"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1",
+                occupied=True,
+                stack=98.82,
+                street_bet=2.4,
+                is_hero=True,
+            ),
+            "3": SeatSnapshot(
+                anchor="3", occupied=True, stack=98.87, street_bet=20.0
+            ),
+        },
+    )
+    assert infer_bb_size(snap) == 0.6
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.FOLD
+    assert "aqo_fold_vs_big_3bet" in act.reason
 
 
 def test_aqo_turn_gutshot_calls_with_implied_odds():

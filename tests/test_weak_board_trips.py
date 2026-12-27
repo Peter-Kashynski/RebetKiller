@@ -191,3 +191,94 @@ def test_weak_trips_check_when_free():
         board_cards=["9c", "9h", "Kd", "2s", "3d"],
     )
     assert decide_pairs_ak_strategy(snap).reason == "weak_trips_check"
+
+
+def test_weak_trips_flop_checked_through_turn_leads_75():
+    snap = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=20.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=True,
+        premium_top_set_flop_line="check_check",
+        hero_hole_cards=["Qh", "9d"],
+        board_cards=["9c", "9h", "Kd", "2s"],
+        seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.BET_POT_PERCENT
+    assert act.raise_pot_percent == 75
+    assert act.reason == "trips_delay_turn_bet_75"
+
+
+def test_strong_trips_turn_checked_through_keeps_own_line():
+    snap = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=24.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=True,
+        turn_street_check_through=True,
+        hero_hole_cards=["Ac", "6c"],
+        board_cards=["3c", "6s", "2d", "6d", "9h"],
+        seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.BET_POT_PERCENT
+    assert act.raise_pot_percent == 50
+    assert act.reason == "strong_trips_lead_half"
+
+
+def test_weak_trips_after_turn_75_river_bets_50_and_folds_to_raise():
+    snap_bet = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=50.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=True,
+        premium_top_set_flop_line="check_check",
+        hero_turn_wager_line="bet_called",
+        hero_hole_cards=["Qh", "9d"],
+        board_cards=["9c", "9h", "Kd", "2s", "3d"],
+        seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True)},
+    )
+    act = decide_pairs_ak_strategy(snap_bet)
+    assert act.kind == ActionKind.BET_POT_PERCENT
+    assert act.raise_pot_percent == 50
+    assert act.reason == "trips_delay_river_bet_50"
+
+    snap_fold = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=70.0,
+        hero_to_act=True,
+        to_call=30.0,
+        hero_street_bet=25.0,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        premium_top_set_flop_line="check_check",
+        hero_turn_wager_line="bet_called",
+        hero_hole_cards=["Qh", "9d"],
+        board_cards=["9c", "9h", "Kd", "2s", "3d"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1",
+                occupied=True,
+                stack=40.0,
+                street_bet=55.0,
+                is_hero=False,
+            ),
+            "2": SeatSnapshot(
+                anchor="2", occupied=True, stack=40.0, street_bet=25.0, is_hero=True
+            ),
+        },
+    )
+    fold = decide_pairs_ak_strategy(snap_fold)
+    assert fold.kind == ActionKind.FOLD
+    assert fold.reason == "trips_delay_fold_raise"
