@@ -1,0 +1,14 @@
+{
+    "description": "Two-account team preflop. Role is derived per hand from QQ+. offset 4 = directly across in 8-max.",
+    "partner_seat_offset": 4,
+    "require_partner_name": true,
+    "strict_hero_name": true,
+    "open_to_bb": 4.0,
+    "squeeze_pct_pot": 50,
+    "premium_reraise_pct_pot": 75,
+    "seat_anchors_clockwise": [1, 2, 3, 4, 5, 6, 7, 8],
+    "accounts": {
+      "bobbymack": { "username": "bobbymack", "partner": "johnbowerisanit" },
+      "johnbowerisanit": { "username": "johnbowerisanit", "partner": "bobbymack" }
+    }
+  }

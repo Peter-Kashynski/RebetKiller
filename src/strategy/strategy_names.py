@@ -22,3 +22,12 @@ def strategy_log_name(strategy: str) -> str:
 def normalize_strategy_for_stats(strategy: str) -> str:
     """Merge legacy log ids into the current name."""
     return strategy_log_name(strategy)
+
+
+TEAM_ACCOUNTS = frozenset({"team_bobbymack", "team_johnbowerisanit"})
+
+
+def team_account(strategy: str) -> str | None:
+    if strategy not in TEAM_ACCOUNTS:
+        return None
+    return strategy.removeprefix("team_")
