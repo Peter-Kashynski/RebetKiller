@@ -386,6 +386,109 @@ def has_made_straight(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     return False
 
 
+def hero_two_card_straight(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    """Straight that needs both hole cards, e.g. 89 on 67T23. Not 89 on 679T2."""
+    if len(hole_cards) != 2:
+        return False
+    r0, r1 = card_rank(hole_cards[0]), card_rank(hole_cards[1])
+    if r0 is None or r1 is None or r0 == r1:
+        return False
+    board_r = set(_board_ranks(board_cards))
+    # A hole rank already on the board means that hole card is not needed.
+    if r0 in board_r or r1 in board_r:
+        return False
+    all_r = {r0, r1} | board_r
+    sequences: list[set[int]] = []
+    for low in range(2, 11):
+        sequences.append(set(range(low, low + 5)))
+    sequences.append({14, 2, 3, 4, 5})
+    for seq in sequences:
+        if seq <= all_r and r0 in seq and r1 in seq:
+            return True
+    return False
+
+
+_STRAIGHT_SEQUENCES: list[set[int]] = [set(range(low, low + 5)) for low in range(2, 11)]
+_STRAIGHT_SEQUENCES.append({14, 2, 3, 4, 5})
+_WHEEL_STRAIGHT = {14, 2, 3, 4, 5}
+
+
+def _straight_high(seq: set[int]) -> int:
+    return 5 if seq == _WHEEL_STRAIGHT else max(seq)
+
+
+def _straight_low(seq: set[int]) -> int:
+    return 14 if seq == _WHEEL_STRAIGHT else min(seq)
+
+
+def _best_straight_high(ranks: set[int]) -> int | None:
+    best: int | None = None
+    for seq in _STRAIGHT_SEQUENCES:
+        if seq <= ranks:
+            high = _straight_high(seq)
+            if best is None or high > best:
+                best = high
+    return best
+
+
+def hero_one_card_straight_info(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> tuple[int, int, set[int]] | None:
+    """Best one-card straight: (high, contributing hole rank, sequence), or None."""
+    if len(hole_cards) != 2 or len(board_cards) < 4:
+        return None
+    hole_r = {card_rank(c) for c in hole_cards if card_rank(c) is not None}
+    board_r = set(_board_ranks(board_cards))
+    if not hole_r:
+        return None
+    best: tuple[int, int, set[int]] | None = None
+    for seq in _STRAIGHT_SEQUENCES:
+        if not seq <= (hole_r | board_r):
+            continue
+        hole_only = (seq & hole_r) - board_r
+        if len(hole_only) != 1:
+            continue
+        high = _straight_high(seq)
+        contrib = next(iter(hole_only))
+        if best is None or high > best[0]:
+            best = (high, contrib, seq)
+    return best
+
+
+def hero_one_card_straight(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    """Straight that needs exactly one hole card, e.g. 89 on 679T2."""
+    return hero_one_card_straight_info(hole_cards=hole_cards, board_cards=board_cards) is not None
+
+
+def hero_nut_straight(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    """True when no higher straight is possible from the board plus two hole cards."""
+    hole_r = {card_rank(c) for c in hole_cards if card_rank(c) is not None}
+    board_r = set(_board_ranks(board_cards))
+    hero_high = _best_straight_high(hole_r | board_r)
+    if hero_high is None:
+        return False
+    for seq in _STRAIGHT_SEQUENCES:
+        if _straight_high(seq) <= hero_high:
+            continue
+        needed = seq - board_r
+        if len(needed) <= 2:
+            return False
+    return True
+
+
+def hero_bottom_end_one_card_straight(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> bool:
+    """Low-end one-card straight that a higher straight can beat, e.g. 9 on TJQK."""
+    info = hero_one_card_straight_info(hole_cards=hole_cards, board_cards=board_cards)
+    if info is None:
+        return False
+    _high, contrib, seq = info
+    if contrib != _straight_low(seq):
+        return False
+    return not hero_nut_straight(hole_cards=hole_cards, board_cards=board_cards)
+
+
 def _hole_suits(hole_cards: list[str]) -> set[str]:
     return {c.strip()[-1].lower() for c in hole_cards if len(c) >= 2}
 
@@ -785,12 +888,16 @@ def river_boat_outs(*, hole_cards: list[str], board_cards: list[str]) -> int:
     return outs
 
 
-def flush_draw_hit_probability(*, cards_to_come: int, outs: int) -> float:
-    """P(hit) with `outs` in a 47- or 46-card unseen deck (flop / turn)."""
+def flush_draw_hit_probability(
+    *, cards_to_come: int, outs: int, unseen: int | None = None
+) -> float:
+    """P(hit) with `outs`. One street uses 47 unseen on the flop and 46 on the turn."""
     if outs <= 0 or cards_to_come <= 0:
         return 0.0
     if cards_to_come == 1:
-        deck = 46
+        deck = 46 if unseen is None else unseen
+        if deck <= 0:
+            return 0.0
         return outs / deck
     if cards_to_come == 2:
         miss = 1.0
@@ -826,6 +933,20 @@ def hero_top_two_pair(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     top, second = unique_board[0], unique_board[1]
     hole = {card_rank(hole_cards[0]), card_rank(hole_cards[1])}
     return top in hole and second in hole
+
+
+def hero_top_third_two_pair(*, hole_cards: list[str], board_cards: list[str]) -> bool:
+    """Both hole cards pair the highest and third-highest distinct board ranks."""
+    if not hero_two_pair_both_hole_cards(
+        hole_cards=hole_cards, board_cards=board_cards
+    ):
+        return False
+    unique_board = sorted(set(_board_ranks(board_cards)), reverse=True)
+    if len(unique_board) < 3:
+        return False
+    top, third = unique_board[0], unique_board[2]
+    hole = {card_rank(hole_cards[0]), card_rank(hole_cards[1])}
+    return top in hole and third in hole
 
 
 def hero_top_bottom_two_pair(

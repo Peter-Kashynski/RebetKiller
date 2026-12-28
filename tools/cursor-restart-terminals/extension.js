@@ -14,11 +14,6 @@ const BOTS = [
     cmd: ".\\tools\\rb.ps1",
   },
   {
-    label: "Chrome",
-    names: ["Chrome", "RebetKiller · Chrome bot :9222"],
-    cmd: ".\\tools\\rc.ps1",
-  },
-  {
     label: "Vivaldi",
     names: ["Vivaldi", "RebetKiller · Vivaldi bot :9225"],
     cmd: ".\\tools\\rv.ps1",
@@ -28,6 +23,15 @@ const BOTS = [
     names: ["Edge", "Microsoft Edge", "RebetKiller · Edge bot :9226"],
     cmd: ".\\tools\\re.ps1",
   },
+];
+
+const NAMED_TERMINALS = [
+  "Command",
+  "Chrome",
+  "Brave",
+  "BravePrivate",
+  "Vivaldi",
+  "Edge",
 ];
 
 function findTerminal(candidates) {
@@ -48,12 +52,16 @@ function findTerminal(candidates) {
   return null;
 }
 
-function writeAck(root, payload) {
+function writeJson(root, filename, payload) {
   const runs = path.join(root, "runs");
   if (!fs.existsSync(runs)) {
     fs.mkdirSync(runs, { recursive: true });
   }
-  fs.writeFileSync(path.join(runs, "restart_terminals.ack.json"), JSON.stringify(payload, null, 2));
+  fs.writeFileSync(path.join(runs, filename), JSON.stringify(payload, null, 2));
+}
+
+function writeAck(root, payload) {
+  writeJson(root, "restart_terminals.ack.json", payload);
 }
 
 async function restartAll(root) {
@@ -77,38 +85,84 @@ async function restartAll(root) {
   });
 }
 
+function openNamedTerminals(root) {
+  const created = [];
+  const existing = [];
+  let last = null;
+  for (const name of NAMED_TERMINALS) {
+    let terminal = findTerminal([name]);
+    if (terminal) {
+      existing.push(terminal.name);
+    } else {
+      terminal = vscode.window.createTerminal({
+        name,
+        cwd: root,
+      });
+      created.push(name);
+    }
+    last = terminal;
+  }
+  if (last) {
+    last.show(true);
+  }
+  writeJson(root, "open_terminals.ack.json", {
+    ok: true,
+    created,
+    existing,
+    terminals: vscode.window.terminals.map((terminal) => terminal.name),
+  });
+}
+
+function consumeRequest(requestPath, run) {
+  if (!fs.existsSync(requestPath)) {
+    return;
+  }
+  try {
+    fs.unlinkSync(requestPath);
+  } catch (err) {
+    return;
+  }
+  run();
+}
+
 function activate(context) {
   const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
   if (!folder) {
     return;
   }
   const root = folder.uri.fsPath;
-  const requestPath = path.join(root, "runs", "restart_terminals.request");
+  const restartRequest = path.join(root, "runs", "restart_terminals.request");
+  const openRequest = path.join(root, "runs", "open_terminals.request");
 
   const runIfRequested = () => {
-    if (!fs.existsSync(requestPath)) {
-      return;
-    }
-    try {
-      fs.unlinkSync(requestPath);
-    } catch (err) {
-      return;
-    }
-    restartAll(root);
+    consumeRequest(restartRequest, () => restartAll(root));
+    consumeRequest(openRequest, () => openNamedTerminals(root));
   };
 
-  const watcher = vscode.workspace.createFileSystemWatcher(
+  const restartWatcher = vscode.workspace.createFileSystemWatcher(
     new vscode.RelativePattern(folder, "runs/restart_terminals.request")
   );
-  watcher.onDidCreate(runIfRequested);
-  watcher.onDidChange(runIfRequested);
-  context.subscriptions.push(watcher);
+  restartWatcher.onDidCreate(runIfRequested);
+  restartWatcher.onDidChange(runIfRequested);
+  context.subscriptions.push(restartWatcher);
+
+  const openWatcher = vscode.workspace.createFileSystemWatcher(
+    new vscode.RelativePattern(folder, "runs/open_terminals.request")
+  );
+  openWatcher.onDidCreate(runIfRequested);
+  openWatcher.onDidChange(runIfRequested);
+  context.subscriptions.push(openWatcher);
 
   const timer = setInterval(runIfRequested, 400);
   context.subscriptions.push({ dispose: () => clearInterval(timer) });
 
   context.subscriptions.push(
     vscode.commands.registerCommand("rebetkiller.restartAllBots", () => restartAll(root))
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("rebetkiller.openNamedTerminals", () =>
+      openNamedTerminals(root)
+    )
   );
 
   runIfRequested();

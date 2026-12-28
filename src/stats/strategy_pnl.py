@@ -267,8 +267,6 @@ def _screenshot_data_url(relative_path: str | None) -> str | None:
     if not path.is_file():
         return None
     data = path.read_bytes()
-    if len(data) > _SCREENSHOT_EMBED_MAX_BYTES:
-        return None
     try:
         from io import BytesIO
 
@@ -281,6 +279,9 @@ def _screenshot_data_url(relative_path: str | None) -> str | None:
         encoded = base64.b64encode(buf.getvalue()).decode("ascii")
         return f"data:image/jpeg;base64,{encoded}"
     except Exception:
+        # Raw PNG embed only when the file is already small enough for the canvas.
+        if len(data) > _SCREENSHOT_EMBED_MAX_BYTES:
+            return None
         encoded = base64.b64encode(data).decode("ascii")
         return f"data:image/png;base64,{encoded}"
 

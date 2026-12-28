@@ -373,7 +373,7 @@ def _draw_blocked_override(
     outs_set = _out_cards(hole, board)
     if not outs_set:
         return None
-    cards_to_come = 2 if len(board) == 3 else 1
+    cards_to_come = 1
     dead = len(outs_set & {c.strip().lower() for c in peer})
     if dead <= 0:
         return None

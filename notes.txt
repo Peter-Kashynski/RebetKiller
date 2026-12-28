@@ -1,3 +1,6 @@
+Open named terminals (Command, Chrome, Brave, BravePrivate, Vivaldi, Edge):
+  .\tools\ot.ps1
+
 Restart bots (stop old python + clear terminal + start) — run IN the Chrome/Brave/Private/Vivaldi/Edge terminal tab:
 
   .\tools\rc.ps1          Chrome
@@ -5,7 +8,7 @@ Restart bots (stop old python + clear terminal + start) — run IN the Chrome/Br
   .\tools\rp.ps1          Brave Private
   .\tools\rv.ps1          Vivaldi
   .\tools\re.ps1          Edge
-  .\tools\ra.ps1          All five (any terminal)
+  .\tools\ra.ps1          Brave, Brave Private, Vivaldi, Edge (Chrome skipped)
 
 One-click: Ctrl+Shift+P → "Tasks: Run Task" → Restart bot: Chrome (or Brave / Brave Private / Vivaldi / Edge)
   Pin that task or bind a key in Keyboard Shortcuts if you want a hotkey.

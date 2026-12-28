@@ -34,6 +34,10 @@ from src.poker.hand_eval import (
     hero_strong_one_card_board_trips,
     has_made_flush,
     has_made_straight,
+    hero_two_card_straight,
+    hero_one_card_straight,
+    hero_nut_straight,
+    hero_bottom_end_one_card_straight,
     river_boat_outs,
     speculative_combo_draw_outs,
     has_set_on_board,
@@ -44,6 +48,7 @@ from src.poker.hand_eval import (
     hero_pair_rank,
     hero_suited_suit,
     hero_top_bottom_two_pair,
+    hero_top_third_two_pair,
     hero_top_two_pair,
     hero_two_pair_both_hole_cards,
     pocket_pair_rank,
@@ -137,7 +142,7 @@ def _spec_four_straight_board_without_top(
 
 
 def speculative_spec_draw_call_ok(snapshot: HandSnapshot) -> bool:
-    """Flush, straight, or combo draw — 1.5× implied pool; combo uses all outs."""
+    """Flush, straight, or combo draw — one-street implied odds × 1.5."""
     hole, board = snapshot.hero_hole_cards, snapshot.board_cards
     if _spec_four_straight_board_without_top(hole, board):
         return False
@@ -145,16 +150,14 @@ def speculative_spec_draw_call_ok(snapshot: HandSnapshot) -> bool:
     if outs <= 0:
         return False
     n_board = len(board)
-    if n_board == 3:
-        cards_to_come = 2
-    elif n_board == 4:
-        cards_to_come = 1
-    else:
+    if n_board not in (3, 4):
         return False
     to_call = snapshot.to_call or 0.0
     if to_call <= 0.01:
         return True
-    p = flush_draw_hit_probability(cards_to_come=cards_to_come, outs=outs)
+    # Flop calls price only the turn card; a river bet would change the odds.
+    unseen = 47 if n_board == 3 else 46
+    p = flush_draw_hit_probability(cards_to_come=1, outs=outs, unseen=unseen)
     if p <= 0.0:
         return False
     pool = _implied_win_pool(snapshot, to_call)
@@ -263,6 +266,320 @@ def _bet_lte_75_pot(snapshot: HandSnapshot) -> bool:
     return to_call <= pot * 0.75 + 0.05
 
 
+def _bet_lte_two_thirds_pot(snapshot: HandSnapshot) -> bool:
+    to_call = snapshot.to_call or 0.0
+    pot = _pot(snapshot)
+    if pot <= 0:
+        return to_call <= 0.01
+    return to_call <= pot * (2.0 / 3.0) + 0.05
+
+
+def _board_three_to_flush(board: list[str]) -> bool:
+    """Exactly three board cards share a suit."""
+    counts: dict[str, int] = {}
+    for c in board:
+        if len(c) < 2:
+            continue
+        suit = c.strip()[-1].lower()
+        counts[suit] = counts.get(suit, 0) + 1
+    return max(counts.values(), default=0) == 3
+
+
+def _street_wager_levels(snapshot: HandSnapshot) -> list[float]:
+    levels = {
+        round(s.street_bet or 0.0, 2)
+        for s in snapshot.seats.values()
+        if s.occupied and (s.street_bet or 0.0) > 0.05
+    }
+    return sorted(levels)
+
+
+def _hero_has_set_or_straight_no_flush(snapshot: HandSnapshot) -> bool:
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if has_full_house_or_better(hole_cards=hole, board_cards=board):
+        return False
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return False
+    if has_set_on_board(hole_cards=hole, board_cards=board):
+        return True
+    return hero_two_card_straight(hole_cards=hole, board_cards=board)
+
+
+def _decide_set_or_straight_three_flush(snapshot: HandSnapshot) -> Action | None:
+    """Set or two-card straight on a 3-flush board: sized calls, 33% vs small bets, 2.25× vs raises."""
+    if snapshot.street not in ("flop", "turn", "river"):
+        return None
+    if not _board_three_to_flush(snapshot.board_cards):
+        return None
+    if not _hero_has_set_or_straight_no_flush(snapshot):
+        return None
+    if not _facing_bet(snapshot):
+        return None
+
+    prefix = "set_straight_3flush"
+    hero_bet = snapshot.hero_street_bet or 0.0
+    if hero_bet <= 0.05:
+        hero_seat = next((s for s in snapshot.seats.values() if s.is_hero), None)
+        if hero_seat is not None:
+            hero_bet = hero_seat.street_bet or 0.0
+
+    # We already bet or raised: fold to a reraise; otherwise call ≤2.25× our wager.
+    if hero_bet > 0.05 and _villain_max_street_bet(snapshot) > hero_bet + 0.05:
+        if len(_street_wager_levels(snapshot)) >= 3:
+            return Action(ActionKind.FOLD, f"{prefix}_fold_reraise")
+        if _villain_max_street_bet(snapshot) <= 2.25 * hero_bet + 0.05:
+            return Action(ActionKind.CALL, f"{prefix}_call_raise_225x")
+        return Action(ActionKind.FOLD, f"{prefix}_fold_raise_over_225x")
+
+    pot = _pot(snapshot)
+    to_call = snapshot.to_call or 0.0
+    if pot > 0.05 and to_call > pot + 0.05:
+        return Action(ActionKind.FOLD, f"{prefix}_fold_over_pot")
+    if pot > 0.05 and to_call + 0.05 >= pot * 0.5:
+        return Action(ActionKind.CALL, f"{prefix}_call_half_to_pot")
+    return _raise_or_call(snapshot, 33, f"{prefix}_raise_33")
+
+
+def _board_has_flush_cards(board: list[str]) -> bool:
+    counts: dict[str, int] = {}
+    for c in board:
+        if len(c) < 2:
+            continue
+        suit = c.strip()[-1].lower()
+        counts[suit] = counts.get(suit, 0) + 1
+    return max(counts.values(), default=0) >= 3
+
+
+def _decide_river_two_card_straight_paired(
+    snapshot: HandSnapshot,
+) -> Action | None:
+    """River two-card straight, paired board, no flush: same bet-in sizes; call raises <3× pot."""
+    if snapshot.street != "river":
+        return None
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if not board_has_paired_rank(board):
+        return None
+    if _board_has_flush_cards(board):
+        return None
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return None
+    if has_full_house_or_better(hole_cards=hole, board_cards=board):
+        return None
+    if not hero_two_card_straight(hole_cards=hole, board_cards=board):
+        return None
+    if not _facing_bet(snapshot):
+        return None
+
+    prefix = "straight_paired_river"
+    if len(_street_wager_levels(snapshot)) >= 3:
+        return Action(ActionKind.FOLD, f"{prefix}_fold_reraise")
+
+    hero_bet = snapshot.hero_street_bet or 0.0
+    if hero_bet <= 0.05:
+        hero_seat = next((s for s in snapshot.seats.values() if s.is_hero), None)
+        if hero_seat is not None:
+            hero_bet = hero_seat.street_bet or 0.0
+
+    pot = _pot(snapshot)
+    to_call = snapshot.to_call or 0.0
+    if hero_bet > 0.05 and _villain_max_street_bet(snapshot) > hero_bet + 0.05:
+        if pot > 0.05 and to_call > pot * 3.0 + 0.05:
+            return Action(ActionKind.FOLD, f"{prefix}_fold_raise_over_3pot")
+        return Action(ActionKind.CALL, f"{prefix}_call_raise_lt_3pot")
+
+    if pot > 0.05 and to_call > pot + 0.05:
+        return Action(ActionKind.FOLD, f"{prefix}_fold_over_pot")
+    if pot > 0.05 and to_call + 0.05 >= pot * 0.5:
+        return Action(ActionKind.CALL, f"{prefix}_call_half_to_pot")
+    return _raise_or_call(snapshot, 33, f"{prefix}_raise_33")
+
+
+def _one_card_river_facing_three_bet(snapshot: HandSnapshot, hero_bet: float) -> bool:
+    """True after we raised and now face a 3-bet."""
+    if len(_street_wager_levels(snapshot)) >= 3:
+        return True
+    for s in snapshot.seats.values():
+        if s.is_hero or not s.occupied:
+            continue
+        bet = s.street_bet or 0.0
+        if 0.05 < bet < hero_bet - 0.05:
+            return True
+    return bool(
+        _hero_checked_this_street(snapshot)
+        and not _one_card_river_called_then_raised(snapshot, hero_bet)
+    )
+
+
+def _one_card_river_called_then_raised(snapshot: HandSnapshot, hero_bet: float) -> bool:
+    """We matched a bet and another player raised."""
+    matched = False
+    raised = False
+    for s in snapshot.seats.values():
+        if s.is_hero or not s.occupied:
+            continue
+        bet = s.street_bet or 0.0
+        if abs(bet - hero_bet) <= 0.05:
+            matched = True
+        if bet > hero_bet + 0.05:
+            raised = True
+    return matched and raised
+
+
+def _hero_street_bet_amount_or_seat(snapshot: HandSnapshot) -> float:
+    hero_bet = snapshot.hero_street_bet or 0.0
+    if hero_bet <= 0.05:
+        hero_seat = next((s for s in snapshot.seats.values() if s.is_hero), None)
+        if hero_seat is not None:
+            hero_bet = hero_seat.street_bet or 0.0
+    return hero_bet
+
+
+def _hero_one_card_straight_excluded(snapshot: HandSnapshot) -> bool:
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if has_full_house_or_better(hole_cards=hole, board_cards=board):
+        return True
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return True
+    if has_set_on_board(hole_cards=hole, board_cards=board):
+        return True
+    return hero_two_card_straight(hole_cards=hole, board_cards=board)
+
+
+def _decide_one_card_straight(snapshot: HandSnapshot) -> Action | None:
+    """Turn/river one-card straights. Bottom end is not treated as made."""
+    if snapshot.street not in ("turn", "river"):
+        return None
+    if _hero_one_card_straight_excluded(snapshot):
+        return None
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if not hero_one_card_straight(hole_cards=hole, board_cards=board):
+        return None
+
+    if hero_bottom_end_one_card_straight(hole_cards=hole, board_cards=board):
+        if _facing_bet(snapshot):
+            return Action(ActionKind.FOLD, "one_card_straight_bottom_fold")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, "one_card_straight_bottom_check")
+        return Action(ActionKind.FOLD, "one_card_straight_bottom_fold")
+
+    if snapshot.street == "turn":
+        if hero_nut_straight(hole_cards=hole, board_cards=board):
+            return None
+        if _facing_bet(snapshot):
+            if _bet_lte_full_pot(snapshot):
+                return Action(ActionKind.CALL, "one_card_straight_turn_call_pot")
+            return Action(ActionKind.FOLD, "one_card_straight_turn_fold_over_pot")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, "one_card_straight_turn_check")
+        return Action(ActionKind.CHECK, "one_card_straight_turn_check")
+
+    prefix = "one_card_straight_river"
+    hero_bet = _hero_street_bet_amount_or_seat(snapshot)
+    if (
+        hero_bet > 0.05
+        and _facing_bet(snapshot)
+        and _villain_max_street_bet(snapshot) > hero_bet + 0.05
+    ):
+        if _one_card_river_facing_three_bet(snapshot, hero_bet):
+            return Action(ActionKind.FOLD, f"{prefix}_fold_3bet")
+        if _one_card_river_called_then_raised(snapshot, hero_bet):
+            if _board_has_flush_cards(board):
+                return Action(ActionKind.FOLD, f"{prefix}_fold_raise_after_call_flush")
+            if not hero_nut_straight(hole_cards=hole, board_cards=board):
+                return Action(ActionKind.FOLD, f"{prefix}_fold_raise_after_call")
+            return Action(ActionKind.CALL, f"{prefix}_call_raise_after_call_nuts")
+        if _villain_max_street_bet(snapshot) <= 3.0 * hero_bet + 0.05:
+            return Action(ActionKind.CALL, f"{prefix}_call_raise_3x")
+        return Action(ActionKind.FOLD, f"{prefix}_fold_raise_over_3x")
+
+    if _facing_bet(snapshot):
+        # Flush possible on the river: never raise; call only up to 2/3 pot.
+        if _board_has_flush_cards(board):
+            if _bet_lte_two_thirds_pot(snapshot):
+                return Action(ActionKind.CALL, f"{prefix}_call_flush_two_thirds")
+            return Action(ActionKind.FOLD, f"{prefix}_fold_flush_over_two_thirds")
+        pot = _pot(snapshot)
+        to_call = snapshot.to_call or 0.0
+        if pot > 0.05 and to_call > pot + 0.05:
+            return Action(ActionKind.FOLD, f"{prefix}_fold_over_pot")
+        if pot > 0.05 and to_call + 0.05 >= pot * 0.5:
+            return Action(ActionKind.CALL, f"{prefix}_call_half_to_pot")
+        return _raise_or_call(snapshot, 33, f"{prefix}_raise_33")
+
+    return _bet_or_check(snapshot, 50, f"{prefix}_bet_half")
+
+
+def _hero_flush_draw_high_rank(snapshot: HandSnapshot) -> int | None:
+    """Highest hole-card rank in a live flush draw; None if no flush draw."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if flush_draw_outs(hole_cards=hole, board_cards=board) <= 0:
+        return None
+    suit = hero_suited_suit(hole)
+    if suit is None:
+        return None
+    ranks = [
+        card_rank(c)
+        for c in hole
+        if len(c) >= 2 and c.strip()[-1].lower() == suit and card_rank(c) is not None
+    ]
+    if not ranks:
+        return None
+    return max(ranks)
+
+
+def _players_still_in(snapshot: HandSnapshot) -> int:
+    return sum(1 for s in snapshot.seats.values() if s.occupied and not s.folded)
+
+
+def _bet_and_call_in_front(snapshot: HandSnapshot) -> bool:
+    """At least two live villains have matched the current street wager."""
+    vmax = _villain_max_street_bet(snapshot)
+    if vmax <= 0.05:
+        return False
+    n = 0
+    for s in snapshot.seats.values():
+        if s.is_hero or not s.occupied or s.folded:
+            continue
+        if abs((s.street_bet or 0.0) - vmax) <= 0.05:
+            n += 1
+    return n >= 2
+
+
+def _hero_has_pair_or_better(snapshot: HandSnapshot) -> bool:
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if hero_pair_rank(hole_cards=hole, board_cards=board) is not None:
+        return True
+    if has_made_straight(hole_cards=hole, board_cards=board):
+        return True
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return True
+    return False
+
+
+def _decide_turn_multiway_flush_draw(snapshot: HandSnapshot) -> Action | None:
+    """Turn multiway, bet+call in front: Q-high+ flush draws need implied odds; worse folds."""
+    if snapshot.street != "turn" and snapshot.board_card_count != 4:
+        return None
+    if snapshot.street != "turn":
+        return None
+    if not _facing_bet(snapshot):
+        return None
+    if _players_still_in(snapshot) < 3:
+        return None
+    if not _bet_and_call_in_front(snapshot):
+        return None
+    if _hero_has_pair_or_better(snapshot):
+        return None
+    high = _hero_flush_draw_high_rank(snapshot)
+    if high is None:
+        return None
+    if high < 12:
+        return Action(ActionKind.FOLD, "turn_mw_fd_fold_below_q")
+    if speculative_spec_draw_call_ok(snapshot):
+        return Action(ActionKind.CALL, "turn_mw_fd_call_qplus_odds")
+    return Action(ActionKind.FOLD, "turn_mw_fd_fold_qplus_odds")
+
+
 def _street_has_bet_then_raise(snapshot: HandSnapshot) -> bool:
     """Two+ distinct street wager levels (open bet then raise, incl. after hero called)."""
     levels = sorted(
@@ -298,6 +615,86 @@ def _facing_villain_raise_over_hero(snapshot: HandSnapshot) -> bool:
     if not _facing_bet(snapshot):
         return False
     return hb > 0.05 and _villain_max_street_bet(snapshot) > hb + 0.05
+
+
+def _facing_a_raise(snapshot: HandSnapshot) -> bool:
+    """Facing a raise: we were raised, or the street already has a bet then a raise."""
+    if not _facing_bet(snapshot):
+        return False
+    if _facing_villain_raise_over_hero(snapshot):
+        return True
+    return _street_has_bet_then_raise(snapshot)
+
+
+def _raiser_stack_behind(snapshot: HandSnapshot) -> float | None:
+    """Remaining stack of the player with the largest street wager."""
+    vmax = _villain_max_street_bet(snapshot)
+    if vmax <= 0.05:
+        return None
+    stacks: list[float] = []
+    for s in snapshot.seats.values():
+        if s.is_hero or not s.occupied or s.folded:
+            continue
+        if (s.street_bet or 0.0) + 0.05 < vmax:
+            continue
+        if s.stack is not None:
+            stacks.append(float(s.stack))
+    if not stacks:
+        return None
+    return max(stacks)
+
+
+def _ak_one_pair_only(snapshot: HandSnapshot) -> bool:
+    """AK with one pair; two pair, trips, and better keep their own lines."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if hole_cards_key(hole) not in AK_HANDS:
+        return False
+    if not _ak_has_playable_pair(snapshot):
+        return False
+    if hero_two_pair_both_hole_cards(hole_cards=hole, board_cards=board):
+        return False
+    if hero_one_card_board_trips(hole_cards=hole, board_cards=board) is not None:
+        return False
+    if has_full_house_or_better(hole_cards=hole, board_cards=board):
+        return False
+    if has_made_straight(hole_cards=hole, board_cards=board):
+        return False
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return False
+    return True
+
+
+def _premium_overpair_only(snapshot: HandSnapshot) -> bool:
+    """QQ+ overpair on an unpaired board; sets and two pair stay on other lines."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if not hero_pocket_overpair(hole_cards=hole, board_cards=board):
+        return False
+    if board_has_paired_rank(board):
+        return False
+    if has_full_house_or_better(hole_cards=hole, board_cards=board):
+        return False
+    return True
+
+
+def _pair_overpair_facing_raise(
+    snapshot: HandSnapshot, *, prefix: str
+) -> Action | None:
+    """Flop: fold raise if raiser has >1 pot behind. Turn: fold if >0.75 pot. Else raise."""
+    if snapshot.street not in ("flop", "turn"):
+        return None
+    if not _facing_a_raise(snapshot):
+        return None
+    pot = _pot(snapshot)
+    behind = _raiser_stack_behind(snapshot)
+    if pot <= 0.05 or behind is None:
+        return None
+    if snapshot.street == "flop":
+        if behind > pot + 0.05:
+            return Action(ActionKind.FOLD, f"{prefix}_fold_raise_flop_deep")
+        return _raise_or_call(snapshot, 75, f"{prefix}_raise_vs_raise_flop")
+    if behind > pot * 0.75 + 0.05:
+        return Action(ActionKind.FOLD, f"{prefix}_fold_raise_turn_deep")
+    return _raise_or_call(snapshot, 75, f"{prefix}_raise_vs_raise_turn")
 
 
 def _hero_last_to_act(snapshot: HandSnapshot) -> bool:
@@ -535,6 +932,17 @@ def _two_pair_checked_through_bet_pct(snapshot: HandSnapshot) -> int | None:
     return None
 
 
+def _two_pair_river_raise_call_multiple(snapshot: HandSnapshot) -> float:
+    """Strong unpaired two pair calls ≤2.5×; weak or paired boards call ≤2.25×."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    strong = hero_top_two_pair(
+        hole_cards=hole, board_cards=board
+    ) or hero_top_bottom_two_pair(hole_cards=hole, board_cards=board)
+    if strong and not board_has_paired_rank(board):
+        return 2.5
+    return 2.25
+
+
 def _two_pair_checked_through_line(snapshot: HandSnapshot) -> Action | None:
     """Non-scare two pair: lead after check-through; fold to a raise of our bet."""
     pct = _two_pair_checked_through_bet_pct(snapshot)
@@ -542,7 +950,9 @@ def _two_pair_checked_through_line(snapshot: HandSnapshot) -> Action | None:
         return None
     prefix = "two_pair_delay"
     if _facing_villain_raise_over_hero(snapshot):
-        if snapshot.street == "river" and _raise_lte_multiple(snapshot, 1.5):
+        if snapshot.street == "river" and _raise_lte_multiple(
+            snapshot, _two_pair_river_raise_call_multiple(snapshot)
+        ):
             return None
         return Action(ActionKind.FOLD, f"{prefix}_fold_raise")
     if _facing_bet(snapshot):
@@ -613,8 +1023,46 @@ def _trips_checked_through_line(snapshot: HandSnapshot) -> Action | None:
     return None
 
 
+def _two_pair_turn_reraise_action(snapshot: HandSnapshot) -> Action:
+    """Turn reraise: jam <½ pot behind; ½–1 pot raise 100% top two/third else fold; >pot fold."""
+    pot = _pot(snapshot)
+    behind = _raiser_stack_behind(snapshot)
+    if pot <= 0.05 or behind is None:
+        return Action(ActionKind.FOLD, "two_pair_turn_fold_reraise")
+    if behind < pot * 0.5 - 0.05:
+        return _raise_or_call(snapshot, 100, "two_pair_turn_jam_reraise_short")
+    if behind > pot + 0.05:
+        return Action(ActionKind.FOLD, "two_pair_turn_fold_reraise_deep")
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    strong = hero_top_two_pair(
+        hole_cards=hole, board_cards=board
+    ) or hero_top_third_two_pair(hole_cards=hole, board_cards=board)
+    if strong:
+        return _raise_or_call(snapshot, 100, "two_pair_turn_raise_100_reraise")
+    return Action(ActionKind.FOLD, "two_pair_turn_fold_reraise_weak")
+
+
+def _two_pair_turn_flush_miss_line(snapshot: HandSnapshot) -> Action | None:
+    """Turn, flush missed, 3-way or fewer: barrel 75%; reraises use stack-behind bands."""
+    if snapshot.street != "turn":
+        return None
+    if _board_has_flush_cards(snapshot.board_cards):
+        return None
+    if _players_still_in(snapshot) > 3:
+        return None
+    if _facing_a_raise(snapshot):
+        return _two_pair_turn_reraise_action(snapshot)
+    if _facing_bet(snapshot):
+        return None
+    if _can_bet(snapshot) or _opponent_checked_to_hero(snapshot):
+        return _bet_or_check(snapshot, 75, "two_pair_turn_bet_75")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "two_pair_turn_check")
+    return None
+
+
 def _two_pair_facing_bet_line(snapshot: HandSnapshot) -> Action | None:
-    """Turn: call a bet. River: raise 33% vs <½ pot; call 3-bet ≤1.5×, else fold."""
+    """Turn: call a bet. River: raise 33% vs <½ pot; call 3-bet ≤2.5×, else fold."""
     board = snapshot.board_cards
     if four_to_flush(board) or four_to_straight(board):
         return None
@@ -623,8 +1071,16 @@ def _two_pair_facing_bet_line(snapshot: HandSnapshot) -> Action | None:
     if not _facing_bet(snapshot):
         return None
     if _facing_villain_raise_over_hero(snapshot):
-        if snapshot.street == "river" and _raise_lte_multiple(snapshot, 1.5):
-            return Action(ActionKind.CALL, "two_pair_river_call_3bet_15x")
+        if snapshot.street == "river" and _raise_lte_multiple(
+            snapshot, _two_pair_river_raise_call_multiple(snapshot)
+        ):
+            mult = _two_pair_river_raise_call_multiple(snapshot)
+            reason = (
+                "two_pair_river_call_3bet_25x"
+                if mult >= 2.5 - 0.01
+                else "two_pair_river_call_raise_225x"
+            )
+            return Action(ActionKind.CALL, reason)
         return Action(ActionKind.FOLD, "two_pair_fold_3bet")
     if snapshot.street == "turn":
         return Action(ActionKind.CALL, "two_pair_turn_call")
@@ -637,6 +1093,8 @@ def _two_pair_passive_line(snapshot: HandSnapshot) -> Action:
     """Check/call ≤half pot; river after a check calls ≤75% on unpaired boards."""
     prefix = "two_pair"
     if _facing_villain_raise_over_hero(snapshot):
+        if snapshot.street == "river" and _raise_lte_multiple(snapshot, 2.25):
+            return Action(ActionKind.CALL, f"{prefix}_river_call_raise_225x")
         trivial = _call_if_trivial_reraise_over_hero_bet(snapshot, prefix=prefix)
         if trivial is not None:
             return trivial
@@ -913,6 +1371,16 @@ def _decide_hero_two_pair(snapshot: HandSnapshot) -> Action | None:
             prefix="two_pair_scary",
             turn_set_boat_odds=snapshot.street == "turn",
         )
+    # Flush completed on the turn: check, then use normal river two-pair rules.
+    if snapshot.street == "turn" and _board_has_flush_cards(board):
+        return _checkdown_action(
+            snapshot,
+            prefix="two_pair_flush",
+            turn_set_boat_odds=True,
+        )
+    turn_barrel = _two_pair_turn_flush_miss_line(snapshot)
+    if turn_barrel is not None:
+        return turn_barrel
     if _limped_flop_checked_to_hero(snapshot):
         return _bet_or_check(
             snapshot,
@@ -977,6 +1445,47 @@ def _small_pair_set_flop(
     return Action(ActionKind.CHECK, "set_flop_check_heuristic")
 
 
+def _street_start_pot(snapshot: HandSnapshot) -> float:
+    """Pot before this street's wagers, recovering from a pot that already includes them."""
+    pot = _pot(snapshot)
+    visible = 0.0
+    for s in snapshot.seats.values():
+        if s.occupied:
+            visible += s.street_bet or 0.0
+    recovered = pot - visible
+    if recovered > 0.05:
+        return recovered
+    displayed = snapshot.pot_displayed or 0.0
+    if displayed > 0.05:
+        return displayed
+    return pot
+
+
+def _hero_raised_this_street(snapshot: HandSnapshot) -> bool:
+    """True when hero's current street wager is a raise, not a first-in bet."""
+    hero_bet = _hero_street_bet_amount_or_seat(snapshot)
+    if hero_bet <= 0.05:
+        return False
+    for s in snapshot.seats.values():
+        if s.is_hero or not s.occupied:
+            continue
+        bet = s.street_bet or 0.0
+        if 0.05 < bet < hero_bet - 0.05:
+            return True
+    return hero_bet > _street_start_pot(snapshot) + 0.05
+
+
+def _unpaired_boat_river_facing_3bet(snapshot: HandSnapshot) -> bool:
+    hero_bet = _hero_street_bet_amount_or_seat(snapshot)
+    if hero_bet <= 0.05 or not _facing_bet(snapshot):
+        return False
+    if _villain_max_street_bet(snapshot) <= hero_bet + 0.05:
+        return False
+    if len(_street_wager_levels(snapshot)) >= 3:
+        return True
+    return _hero_raised_this_street(snapshot)
+
+
 def _small_pair_set_turn_river(
     snapshot: HandSnapshot,
     *,
@@ -1009,6 +1518,15 @@ def _small_pair_set_turn_river(
 
     if snapshot.street == "river":
         if _facing_bet(snapshot):
+            hole = snapshot.hero_hole_cards
+            if boat and pocket_pair_rank(hole) is None:
+                if _unpaired_boat_river_facing_3bet(snapshot):
+                    return _raise_or_call(
+                        snapshot, 100, "unpaired_boat_river_4bet_100"
+                    )
+                return _raise_or_call(
+                    snapshot, 75, "unpaired_boat_river_raise_75"
+                )
             return _raise_or_call(snapshot, 100, "set_river_raise_vs_aggression")
         return _bet_or_check(snapshot, 75, "set_river_bet")
 
@@ -1343,6 +1861,10 @@ def _decide_premium_postflop(snapshot: HandSnapshot) -> Action:
         return _decide_premium_top_set(snapshot, pr)
     if _premium_scary_board(snapshot, pr):
         return _checkdown_action(snapshot, prefix="premium_scary")
+    if _premium_overpair_only(snapshot):
+        raised = _pair_overpair_facing_raise(snapshot, prefix="premium")
+        if raised is not None:
+            return raised
     return _value_line_action(snapshot, prefix="premium")
 
 
@@ -1631,6 +2153,10 @@ def _decide_ak_postflop(snapshot: HandSnapshot) -> Action:
         if _scary_board_no_boat(snapshot, check_overcard=False):
             return _checkdown_action(snapshot, prefix="ak_scary_made")
 
+    if _ak_one_pair_only(snapshot):
+        raised = _pair_overpair_facing_raise(snapshot, prefix="ak")
+        if raised is not None:
+            return raised
     return _value_line_action(snapshot, prefix="ak")
 
 
@@ -2192,6 +2718,68 @@ def _pairs_ak_war_raise_pct(
     return base
 
 
+def _hero_cold_preflop(snapshot: HandSnapshot, *, bb_size: float) -> bool:
+    """Hero has not raised yet: blinds or a limp only."""
+    return _hero_preflop_wager(snapshot) <= bb_size + 0.05
+
+
+def _preflop_4bet_range(key: str | None) -> bool:
+    """Normal 4-bet range: QQ+ and AK, same hands we 3-bet vs an open."""
+    return key is not None and (key in PREMIUM_PAIRS or key in AK_HANDS)
+
+
+def _cold_facing_3bet_or_4bet(
+    snapshot: HandSnapshot, *, bb_size: float
+) -> str | None:
+    """'3bet' or '4bet' when a re-raise happens before hero raises; else None."""
+    if snapshot.street != "preflop" or not _facing_bet(snapshot):
+        return None
+    if not voluntary_raise_present(snapshot, bb_size=bb_size):
+        return None
+    if not _hero_cold_preflop(snapshot, bb_size=bb_size):
+        return None
+    tiers = preflop_raise_tiers(snapshot, bb_size=bb_size)
+    # After the opener 4-bets, the open size is gone; the leftover low tier is the 3-bet.
+    four_bet_low_tier = bool(tiers) and min(tiers) > bb_size * 6.0 + 0.05
+    if (
+        len(tiers) >= 3
+        or preflop_facing_4bet_plus(snapshot, bb_size=bb_size)
+        or (len(tiers) >= 2 and four_bet_low_tier)
+    ):
+        return "4bet"
+    if len(tiers) >= 2:
+        return "3bet"
+    return None
+
+
+def _decide_cold_3bet_4bet_preflop(snapshot: HandSnapshot) -> Action | None:
+    """Cold 3-bet: call pairs with odds, 4-bet QQ+/AK. Cold 4-bet: pairs need odds."""
+    bb_size = _preflop_bb_size(snapshot)
+    spot = _cold_facing_3bet_or_4bet(snapshot, bb_size=bb_size)
+    if spot is None:
+        return None
+    key = hole_cards_key(snapshot.hero_hole_cards)
+    pair = pocket_pair_rank(snapshot.hero_hole_cards) is not None
+
+    if spot == "4bet":
+        if _preflop_4bet_range(key):
+            return None
+        if pair and small_pair_preflop_call_ok(snapshot):
+            return Action(ActionKind.CALL, f"cold_4bet_call_pair_odds_{key}")
+        if pair:
+            return Action(ActionKind.FOLD, f"cold_4bet_fold_pair_odds_{key}")
+        return Action(ActionKind.FOLD, f"cold_4bet_fold_{key or 'xx'}")
+
+    if _preflop_4bet_range(key):
+        pct = 100 if key in PREMIUM_PAIRS else 75
+        return _raise_or_call(snapshot, pct, f"cold_3bet_4bet_{key}")
+    if pair and small_pair_preflop_call_ok(snapshot):
+        return Action(ActionKind.CALL, f"cold_3bet_call_pair_odds_{key}")
+    if pair:
+        return Action(ActionKind.FOLD, f"cold_3bet_fold_pair_odds_{key}")
+    return Action(ActionKind.FOLD, f"cold_3bet_fold_{key or 'xx'}")
+
+
 def _decide_premium_ak_preflop(
     snapshot: HandSnapshot,
     bucket: HandBucket,
@@ -2368,6 +2956,20 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
     if len(snapshot.hero_hole_cards) < 2:
         return Action(ActionKind.NONE, "unknown_hole_cards")
 
+    if snapshot.street != "preflop":
+        three_flush = _decide_set_or_straight_three_flush(snapshot)
+        if three_flush is not None:
+            return three_flush
+        paired_straight = _decide_river_two_card_straight_paired(snapshot)
+        if paired_straight is not None:
+            return paired_straight
+        one_card_straight = _decide_one_card_straight(snapshot)
+        if one_card_straight is not None:
+            return one_card_straight
+        turn_fd = _decide_turn_multiway_flush_draw(snapshot)
+        if turn_fd is not None:
+            return turn_fd
+
     bucket, key = classify_hand(snapshot.hero_hole_cards)
     if bucket == HandBucket.OUT:
         if snapshot.street != "preflop":
@@ -2388,6 +2990,9 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
                 jam = _preflop_short_jam_call_fold(snapshot, key)
                 if jam is not None:
                     return jam
+                cold = _decide_cold_3bet_4bet_preflop(snapshot)
+                if cold is not None:
+                    return cold
                 return Action(ActionKind.FOLD, "pairs_ak_fold_out_of_range")
         if _can_check(snapshot):
             return Action(ActionKind.CHECK, "pairs_ak_check_out")
@@ -2400,6 +3005,9 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
         bb_min_open = _decide_bb_min_open_call(snapshot)
         if bb_min_open is not None:
             return bb_min_open
+        cold = _decide_cold_3bet_4bet_preflop(snapshot)
+        if cold is not None:
+            return cold
         if bucket == HandBucket.SMALL_PAIR:
             return _decide_small_pair_preflop(snapshot)
         if bucket == HandBucket.SUITED_CONNECTOR:

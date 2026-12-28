@@ -1,8 +1,8 @@
 {
   "name": "rebetkiller-restart-terminals",
   "displayName": "RebetKiller Restart Terminals",
-  "description": "Runs rc.ps1, rb.ps1, rp.ps1, rv.ps1, and re.ps1 in the Chrome, Brave, BravePrivate, Vivaldi, and Edge terminals.",
-  "version": "0.0.2",
+  "description": "Opens the Command and browser terminals, and restarts bots in the named tabs.",
+  "version": "0.0.3",
   "publisher": "rebetkiller",
   "engines": {
     "vscode": "^1.80.0"
@@ -16,6 +16,10 @@
       {
         "command": "rebetkiller.restartAllBots",
         "title": "RebetKiller: Restart all bots in named terminals"
+      },
+      {
+        "command": "rebetkiller.openNamedTerminals",
+        "title": "RebetKiller: Open Command and browser terminals"
       }
     ]
   }

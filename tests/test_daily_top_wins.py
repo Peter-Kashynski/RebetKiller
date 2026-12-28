@@ -270,3 +270,44 @@ def test_team_big_win_screenshot_lists_with_pairs_default(tmp_path, monkeypatch)
     wins = report.daily_top_wins()["2026-12-27"]
     assert wins[0]["profit_bb"] == 24.44
     assert wins[0]["screenshot_data_url"]
+
+
+def test_oversized_png_screenshot_still_lists_after_compress(tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    Image = pytest.importorskip("PIL.Image")
+    import src.stats.strategy_pnl as spnl
+
+    shot_rel = "runs/hand_shots/team_robjungle/hand_8.png"
+    shot_path = tmp_path / shot_rel
+    shot_path.parent.mkdir(parents=True)
+    noise = Image.frombytes("RGB", (1200, 800), os.urandom(1200 * 800 * 3))
+    noise.save(shot_path, format="PNG")
+    assert shot_path.stat().st_size > spnl._SCREENSHOT_EMBED_MAX_BYTES
+
+    log = tmp_path / "team_robjungle.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "event": "hand_pnl",
+                "strategy": "team_robjungle",
+                "ts": "2026-12-27T22:00:00+00:00",
+                "profit_chips": 73.71,
+                "profit_bb": 73.71,
+                "bb_size": 1.0,
+                "hand_max_pot": 153.92,
+                "hero_invested_chips": 90.0,
+                "hand_number": 8,
+                "win_screenshot": shot_rel,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(spnl, "ROOT", tmp_path)
+    wins = aggregate_strategy_pnl_paths([log]).daily_top_wins()["2026-12-27"]
+    assert wins[0]["profit_bb"] == 73.71
+    assert wins[0]["screenshot_data_url"]
+    assert wins[0]["screenshot_data_url"].startswith("data:image/jpeg;base64,")

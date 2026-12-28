@@ -5,6 +5,7 @@ from src.actuation.top_up import (
     SHORT_TABLE_REJOIN_COOLDOWN_S,
     TopUpConfig,
     TopUpRunner,
+    infer_table_buy_in_from_stacks,
     needs_top_up,
     table_has_min_players,
 )
@@ -282,6 +283,93 @@ def test_low_stack_still_topups_after_seated():
         "src.actuation.top_up.read_intended_stack_max_buy_in", return_value=None
     ):
         blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is True
+    assert runner.phase == "leave"
+
+
+def test_infer_buy_in_from_seated_100_chip_stacks():
+    assert (
+        infer_table_buy_in_from_stacks(
+            [88.89, 92.63, 28.47, 5.75], fallback=25.0
+        )
+        == 100.0
+    )
+    assert infer_table_buy_in_from_stacks([99.0, 88.89], fallback=25.0) == 100.0
+    assert infer_table_buy_in_from_stacks([107.52, 88.0], fallback=25.0) == 100.0
+    assert infer_table_buy_in_from_stacks([70.86, 92.63], fallback=25.0) == 100.0
+    # Short stacks near 25 must not mark a 100-chip table as a 25-chip table.
+    assert (
+        infer_table_buy_in_from_stacks(
+            [88.89, 92.63, 23.59, 28.47], fallback=100.0
+        )
+        == 100.0
+    )
+    assert (
+        infer_table_buy_in_from_stacks(
+            [88.89, 92.63, 23.59, 28.47], fallback=25.0
+        )
+        == 100.0
+    )
+    assert infer_table_buy_in_from_stacks([99.0, 182.27], fallback=100.0) == 100.0
+    # 100-max winners can sit around 130–150; that is still a 100-chip table.
+    assert (
+        infer_table_buy_in_from_stacks(
+            [132.16, 113.21, 93.75, 81.47], fallback=100.0
+        )
+        == 100.0
+    )
+    assert infer_table_buy_in_from_stacks([150.0, 100.0], fallback=100.0) == 100.0
+    assert infer_table_buy_in_from_stacks([148.0, 93.75], fallback=100.0) == 100.0
+
+
+def test_infer_buy_in_keeps_smaller_tables():
+    assert infer_table_buy_in_from_stacks([24.0, 18.5], fallback=25.0) == 25.0
+    assert infer_table_buy_in_from_stacks([48.0, 31.0], fallback=50.0) == 50.0
+    assert infer_table_buy_in_from_stacks([70.0, 48.0], fallback=50.0) == 50.0
+
+
+def test_seated_short_stack_learns_100_and_leaves():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=25.0, threshold=0.9)
+    )
+    reader = MagicMock()
+    snap = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=0.0,
+        hero_to_act=False,
+        action_labels=[],
+        check_call_mode=None,
+        hero_folded=True,
+        seats={
+            "3": SeatSnapshot(
+                anchor="3",
+                occupied=True,
+                stack=88.89,
+                is_hero=True,
+                name="Vishy",
+            ),
+            "5": SeatSnapshot(
+                anchor="5",
+                occupied=True,
+                stack=92.63,
+                name="RobJungle2",
+            ),
+            "7": SeatSnapshot(
+                anchor="7",
+                occupied=True,
+                stack=23.59,
+                name="Playboiipj",
+            ),
+        },
+    )
+    with patch("src.actuation.top_up.leave_seat_visible", return_value=True), patch(
+        "src.actuation.top_up.take_seat_visible", return_value=False
+    ), patch(
+        "src.actuation.top_up.read_intended_stack_max_buy_in", return_value=None
+    ):
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert runner.table_buy_in() == 100.0
     assert blocked is True
     assert runner.phase == "leave"
 

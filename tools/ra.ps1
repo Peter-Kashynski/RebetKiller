@@ -1,4 +1,5 @@
-# Restart all bots by running rc/rb/rp/rv/re in the named browser terminals.
+# Restart team bots by running rb/rp/rv/re in the named browser terminals.
+# Chrome is skipped for now so that table can be played by hand.
 $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\BotLaunch.ps1"
 Set-Location (Join-Path $PSScriptRoot "..")
@@ -26,13 +27,14 @@ if (Test-Path $ack) { Remove-Item $ack -Force }
 if (Test-Path $request) { Remove-Item $request -Force }
 
 $logs = @(
-    "runs\dom_watch.jsonl",
     "runs\dom_watch_brave.jsonl",
     "runs\dom_watch_brave_private.jsonl",
     "runs\dom_watch_vivaldi.jsonl",
     "runs\dom_watch_edge.jsonl",
     "runs\team_bobbymack.jsonl",
-    "runs\team_johnbowerisanit.jsonl"
+    "runs\team_johnbowerisanit.jsonl",
+    "runs\team_vishy.jsonl",
+    "runs\team_robjungle.jsonl"
 )
 foreach ($log in $logs) {
     Stop-RebetBotLog -LogPath $log
@@ -60,16 +62,20 @@ if (-not (Test-Path $ack)) {
 
 $result = Get-Content $ack -Raw | ConvertFrom-Json
 $expected = @(
-    @{ label = "Chrome"; cmd = ".\tools\rc.ps1" },
     @{ label = "Brave"; cmd = ".\tools\rb.ps1" },
     @{ label = "BravePrivate"; cmd = ".\tools\rp.ps1" },
     @{ label = "Vivaldi"; cmd = ".\tools\rv.ps1" },
     @{ label = "Edge"; cmd = ".\tools\re.ps1" }
 )
 $sentCmds = @($result.sent | ForEach-Object { [string]$_.cmd })
+$chromeStarted = $sentCmds -contains ".\tools\rc.ps1"
+if ($chromeStarted) {
+    Stop-RebetBotLog -LogPath "runs\dom_watch.jsonl"
+    Write-Host "Stopped the Chrome bot. Reload Cursor once (Ctrl+Shift+P -> Developer: Reload Window) so .\tools\ra.ps1 leaves Chrome alone."
+}
 $notSent = @($expected | Where-Object { $sentCmds -notcontains $_.cmd })
-if ($result.ok -and $notSent.Count -eq 0) {
-    Write-Host "Ran .\tools\rc.ps1 in Chrome, .\tools\rb.ps1 in Brave, .\tools\rp.ps1 in BravePrivate, .\tools\rv.ps1 in Vivaldi, and .\tools\re.ps1 in Edge."
+if ($notSent.Count -eq 0) {
+    Write-Host "Ran .\tools\rb.ps1 in Brave, .\tools\rp.ps1 in BravePrivate, .\tools\rv.ps1 in Vivaldi, and .\tools\re.ps1 in Edge. Chrome was left alone."
     exit 0
 }
 

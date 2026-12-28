@@ -33,6 +33,75 @@ POST_TOP_UP_COOLDOWN_S = 12.0
 SHORT_TABLE_REJOIN_COOLDOWN_S = 30.0
 # Ignore brief seated/unseated DOM flicker so the buy-in line is not reprinted.
 UNSEATED_BUYIN_CLEAR_S = 2.5
+# ReBet cash tables use these max buy-ins. Winners may sit a bit above the cap.
+STANDARD_TABLE_BUY_INS = (25.0, 50.0, 100.0, 150.0, 200.0)
+_WINNER_OVER_MAX = 1.20
+# A 100-max winner can sit well above 100; do not treat that as a 150-max table.
+_CONFIG_WINNER_CAP = 2.0
+
+
+def infer_table_buy_in_from_stacks(
+    stacks: list[float],
+    *,
+    fallback: float,
+) -> float | None:
+    """Guess table max buy-in from seated stacks when the sit dialog was never seen."""
+    vals = [float(s) for s in stacks if s is not None and float(s) >= 5.0]
+    if not vals:
+        return None
+    peak = max(vals)
+
+    matched = [
+        standard
+        for standard in STANDARD_TABLE_BUY_INS
+        if peak <= standard * 2.5 + 0.05
+        and any(abs(v - standard) <= max(1.5, standard * 0.03) for v in vals)
+    ]
+    if matched:
+        best = max(matched)
+        if (
+            fallback > 0
+            and best > fallback + 0.05
+            and peak <= fallback * _CONFIG_WINNER_CAP + 0.05
+        ):
+            at_or_below = [m for m in matched if m <= fallback + 0.05]
+            return max(at_or_below) if at_or_below else fallback
+        return best
+
+    holding: float | None = None
+    for standard in STANDARD_TABLE_BUY_INS:
+        if peak <= standard * _WINNER_OVER_MAX + 0.05:
+            holding = standard
+            break
+    if holding is None:
+        return None
+
+    if fallback > 0 and peak <= fallback * _WINNER_OVER_MAX + 0.05:
+        if holding + 0.05 < fallback and peak >= holding * 0.75:
+            return holding
+        return fallback
+
+    if fallback > 0 and peak > fallback * 1.05 + 0.05:
+        # Deep stacks on the configured table are winners, not a larger max buy-in.
+        if peak <= fallback * _CONFIG_WINNER_CAP + 0.05:
+            return fallback
+        # Only jump up when the peak looks like that larger table, not a short 50-chip winner.
+        if peak >= holding * 0.80:
+            return holding
+        return fallback
+    if peak >= holding * 0.80:
+        return holding
+    return fallback if fallback > 0 else None
+
+
+def _occupied_stacks(snap: HandSnapshot) -> list[float]:
+    stacks: list[float] = []
+    for seat in snap.seats.values():
+        if seat.occupied and seat.stack is not None:
+            stacks.append(float(seat.stack))
+    return stacks
+
+
 def _confirmed_hero_seat(snap: HandSnapshot):
     """Hero seat from DOM (You) discovery — name field strips '(You)' so use is_hero."""
     for seat in snap.seats.values():
@@ -308,6 +377,12 @@ class TopUpRunner:
         if stack is None or stack < 5:
             return
         fallback = self.cfg.buy_in_chips
+        inferred = infer_table_buy_in_from_stacks(
+            _occupied_stacks(snap), fallback=fallback
+        )
+        if inferred is not None:
+            self.remember_table_buy_in(inferred)
+            return
         lo = fallback * self.cfg.threshold - 0.5
         hi = fallback * 1.05 + 0.05
         if lo <= stack <= hi:
