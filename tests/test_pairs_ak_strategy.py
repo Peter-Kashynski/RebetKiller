@@ -1457,6 +1457,24 @@ def test_ak_hu_oop_river_check():
     assert act.kind == ActionKind.CHECK
     assert act.reason == "ak_hu_oop_delay_river_check"
 
+    can_bet = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=24.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=False,
+        premium_top_set_flop_line="check_check",
+        turn_street_check_through=True,
+        hero_hole_cards=["Ah", "Kd"],
+        board_cards=["2s", "3d", "8c", "9h", "Jc"],
+        seats=_hu_ak_seats(),
+    )
+    still = decide_pairs_ak_strategy(can_bet)
+    assert still.kind == ActionKind.CHECK
+    assert still.reason == "ak_hu_oop_delay_river_check"
+
 
 def test_mine_pair_overpair_limped_flop_lead_turn_river():
     flop = HandSnapshot(
@@ -1489,7 +1507,7 @@ def test_mine_pair_overpair_limped_flop_lead_turn_river():
     )
     act_t = decide_pairs_ak_strategy(turn)
     assert act_t.kind == ActionKind.BET_POT_PERCENT
-    assert act_t.raise_pot_percent == 75
+    assert act_t.raise_pot_percent == 50
 
     river = HandSnapshot(
         street="river",
@@ -1508,7 +1526,7 @@ def test_mine_pair_overpair_limped_flop_lead_turn_river():
     assert act_r.raise_pot_percent == 50
 
 
-def test_mine_pair_overpair_limped_flop_raise_vs_donk_fold_turn_lead():
+def test_mine_pair_overpair_limped_flop_call_half_fold_over_half():
     vs_bet = HandSnapshot(
         street="flop",
         board_card_count=3,
@@ -1527,8 +1545,29 @@ def test_mine_pair_overpair_limped_flop_raise_vs_donk_fold_turn_lead():
         },
     )
     act = decide_pairs_ak_strategy(vs_bet)
-    assert act.kind == ActionKind.RAISE
-    assert act.raise_pot_percent == 50
+    assert act.kind == ActionKind.CALL
+    assert act.reason == "mine_overpair_flop_call_half"
+
+    over_half = HandSnapshot(
+        street="flop",
+        board_card_count=3,
+        pot=24.0,
+        hero_to_act=True,
+        to_call=13.0,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        hero_hole_cards=["8h", "8c"],
+        board_cards=["7d", "5s", "2c"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=70.0, street_bet=13.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=70.0, is_hero=True),
+        },
+    )
+    over_act = decide_pairs_ak_strategy(over_half)
+    assert over_act.kind == ActionKind.FOLD
+    assert over_act.reason == "mine_overpair_flop_fold_over_half"
 
     three_bet = HandSnapshot(
         street="flop",
@@ -1550,9 +1589,11 @@ def test_mine_pair_overpair_limped_flop_raise_vs_donk_fold_turn_lead():
             ),
         },
     )
-    assert decide_pairs_ak_strategy(three_bet).kind == ActionKind.FOLD
+    three_act = decide_pairs_ak_strategy(three_bet)
+    assert three_act.kind == ActionKind.FOLD
+    assert three_act.reason == "mine_overpair_fold_raise"
 
-    turn_lead = HandSnapshot(
+    turn_half = HandSnapshot(
         street="turn",
         board_card_count=4,
         pot=30.0,
@@ -1569,7 +1610,30 @@ def test_mine_pair_overpair_limped_flop_raise_vs_donk_fold_turn_lead():
             "2": SeatSnapshot(anchor="2", occupied=True, stack=60.0, is_hero=True),
         },
     )
-    assert decide_pairs_ak_strategy(turn_lead).kind == ActionKind.FOLD
+    turn_act = decide_pairs_ak_strategy(turn_half)
+    assert turn_act.kind == ActionKind.CALL
+    assert turn_act.reason == "mine_overpair_turn_call_half"
+
+    turn_big = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=30.0,
+        hero_to_act=True,
+        to_call=16.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["8h", "8c"],
+        board_cards=["7d", "5s", "2c", "3h"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=60.0, street_bet=16.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=60.0, is_hero=True),
+        },
+    )
+    turn_big_act = decide_pairs_ak_strategy(turn_big)
+    assert turn_big_act.kind == ActionKind.FOLD
+    assert turn_big_act.reason == "mine_overpair_turn_fold_over_half"
 
 
 def test_mine_pair_overpair_raised_pot_check_xr_and_pfr_check_bet():
@@ -1611,8 +1675,8 @@ def test_mine_pair_overpair_raised_pot_check_xr_and_pfr_check_bet():
         },
     )
     act = decide_pairs_ak_strategy(xr)
-    assert act.kind == ActionKind.RAISE
-    assert act.raise_pot_percent == 50
+    assert act.kind == ActionKind.CALL
+    assert act.reason == "mine_overpair_flop_call_half"
 
     pfr_check = HandSnapshot(
         street="flop",
@@ -1654,7 +1718,26 @@ def test_mine_pair_overpair_demoted_on_overcard_and_trivial_river_call():
         seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=70.0, is_hero=True)},
     )
     assert decide_pairs_ak_strategy(demoted).kind == ActionKind.FOLD
-    assert decide_pairs_ak_strategy(demoted).reason == "mine_pair_demoted_fold_set_odds"
+    assert decide_pairs_ak_strategy(demoted).reason == "mine_overpair_lost_fold_any_bet"
+
+    demoted_small = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=30.0,
+        hero_to_act=True,
+        to_call=5.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["8h", "8c"],
+        board_cards=["7d", "5s", "2c", "Kh"],
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=100.0, street_bet=5.0),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=90.0, is_hero=True),
+        },
+    )
+    demoted_small_act = decide_pairs_ak_strategy(demoted_small)
+    assert demoted_small_act.kind == ActionKind.FOLD
+    assert demoted_small_act.reason == "mine_overpair_lost_fold_any_bet"
 
     deep = HandSnapshot(
         street="flop",
@@ -1794,8 +1877,129 @@ def test_mine_pair_overpair_demoted_on_overcard_and_trivial_river_call():
         },
     )
     act = decide_pairs_ak_strategy(trivial)
-    assert act.kind == ActionKind.CALL
-    assert "mine_overpair_call_trivial_raise" in act.reason
+    assert act.kind == ActionKind.FOLD
+    assert act.reason == "mine_overpair_fold_raise"
+
+
+def test_mine_pair_overpair_turn_river_half_pot_and_fold_raise():
+    turn_bet = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=36.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=True,
+        hero_hole_cards=["Th", "Td"],
+        board_cards=["5h", "6h", "3s", "2c"],
+        seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=70.0, is_hero=True)},
+    )
+    turn_lead = decide_pairs_ak_strategy(turn_bet)
+    assert turn_lead.kind == ActionKind.BET_POT_PERCENT
+    assert turn_lead.raise_pot_percent == 50
+
+    turn_raise = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=54.0,
+        hero_to_act=True,
+        to_call=18.0,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        hero_hole_cards=["Th", "Td"],
+        board_cards=["5h", "6h", "3s", "2c"],
+        hero_street_bet=18.0,
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=50.0, street_bet=36.0, is_hero=False
+            ),
+            "2": SeatSnapshot(
+                anchor="2", occupied=True, stack=50.0, street_bet=18.0, is_hero=True
+            ),
+        },
+    )
+    turn_raise_act = decide_pairs_ak_strategy(turn_raise)
+    assert turn_raise_act.kind == ActionKind.FOLD
+    assert turn_raise_act.reason == "mine_overpair_fold_raise"
+
+    river_half = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=40.0,
+        hero_to_act=True,
+        to_call=20.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["Th", "Td"],
+        board_cards=["5h", "6h", "3s", "2c", "9d"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=50.0, street_bet=20.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=50.0, is_hero=True),
+        },
+    )
+    river_call = decide_pairs_ak_strategy(river_half)
+    assert river_call.kind == ActionKind.CALL
+    assert river_call.reason == "mine_overpair_river_call_half"
+
+    river_big = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=40.0,
+        hero_to_act=True,
+        to_call=21.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["Th", "Td"],
+        board_cards=["5h", "6h", "3s", "2c", "9d"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=50.0, street_bet=21.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=50.0, is_hero=True),
+        },
+    )
+    river_fold = decide_pairs_ak_strategy(river_big)
+    assert river_fold.kind == ActionKind.FOLD
+    assert river_fold.reason == "mine_overpair_river_fold_over_half"
+
+    river_checked = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=40.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=True,
+        hero_hole_cards=["Th", "Td"],
+        board_cards=["5h", "6h", "3s", "2c", "9d"],
+        seats={"2": SeatSnapshot(anchor="2", occupied=True, stack=50.0, is_hero=True)},
+    )
+    river_lead = decide_pairs_ak_strategy(river_checked)
+    assert river_lead.kind == ActionKind.BET_POT_PERCENT
+    assert river_lead.raise_pot_percent == 50
+
+    river_overcard = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=40.0,
+        hero_to_act=True,
+        to_call=8.0,
+        action_labels=["FOLD", "CALL"],
+        check_call_mode="call",
+        hero_hole_cards=["Th", "Td"],
+        board_cards=["5h", "6h", "3s", "2c", "Kd"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=50.0, street_bet=8.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=50.0, is_hero=True),
+        },
+    )
+    overcard_act = decide_pairs_ak_strategy(river_overcard)
+    assert overcard_act.kind == ActionKind.FOLD
+    assert overcard_act.reason == "mine_overpair_lost_fold_any_bet"
 
 
 def test_aqo_bb_raises_over_limps():
@@ -2153,6 +2357,178 @@ def test_aqo_flop_q_with_k_folds_to_bet():
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.FOLD
     assert "aqo_passive" in act.reason
+
+
+def _aqo_3bet_q_snap(
+    *,
+    street: str,
+    board: list[str],
+    pot: float,
+    to_call: float = 0.0,
+    hero_street_bet: float = 0.0,
+    villain_street_bet: float = 0.0,
+    facing: bool = False,
+    pfr: str = "1",
+):
+    board_n = {"flop": 3, "turn": 4, "river": 5}[street]
+    labels = ["FOLD", "CALL", "RAISE"] if facing else ["FOLD", "CHECK", "BET"]
+    return HandSnapshot(
+        street=street,
+        board_card_count=board_n,
+        pot=pot,
+        hero_to_act=True,
+        to_call=to_call,
+        action_labels=labels,
+        check_call_mode="call" if facing else "check",
+        hero_hole_cards=["Ah", "Qd"],
+        board_cards=board,
+        hero_street_bet=hero_street_bet,
+        preflop_raiser_anchor=pfr,
+        preflop_3bet=True,
+        opponent_checked=not facing,
+        seats={
+            "1": SeatSnapshot(
+                anchor="1",
+                occupied=True,
+                stack=80.0,
+                street_bet=villain_street_bet,
+                is_hero=False,
+            ),
+            "2": SeatSnapshot(
+                anchor="2",
+                occupied=True,
+                stack=80.0,
+                street_bet=hero_street_bet,
+                is_hero=True,
+            ),
+        },
+    )
+
+
+def test_aqo_3bet_caller_queen_check_call_line():
+    flop_check = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(street="flop", board=["Qh", "7c", "2d"], pot=20.0)
+    )
+    assert flop_check.kind == ActionKind.CHECK
+    assert flop_check.reason == "aqo_3bet_q_flop_check"
+
+    flop_75 = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="flop",
+            board=["Qh", "7c", "2d"],
+            pot=20.0,
+            to_call=15.0,
+            villain_street_bet=15.0,
+            facing=True,
+        )
+    )
+    assert flop_75.kind == ActionKind.CALL
+    assert flop_75.reason == "aqo_3bet_q_flop_call_75"
+
+    flop_big = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="flop",
+            board=["Qh", "7c", "2d"],
+            pot=20.0,
+            to_call=16.0,
+            villain_street_bet=16.0,
+            facing=True,
+        )
+    )
+    assert flop_big.kind == ActionKind.FOLD
+    assert flop_big.reason == "aqo_3bet_q_flop_fold_over_75"
+
+    flop_raise = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="flop",
+            board=["Qh", "7c", "2d"],
+            pot=40.0,
+            to_call=18.0,
+            hero_street_bet=10.0,
+            villain_street_bet=28.0,
+            facing=True,
+        )
+    )
+    assert flop_raise.kind == ActionKind.FOLD
+    assert flop_raise.reason == "aqo_3bet_q_fold_raise"
+
+    turn_half = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="turn",
+            board=["Qh", "7c", "2d", "9s"],
+            pot=30.0,
+            to_call=15.0,
+            villain_street_bet=15.0,
+            facing=True,
+        )
+    )
+    assert turn_half.kind == ActionKind.CALL
+    assert turn_half.reason == "aqo_3bet_q_turn_call_half"
+
+    turn_big = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="turn",
+            board=["Qh", "7c", "2d", "9s"],
+            pot=30.0,
+            to_call=16.0,
+            villain_street_bet=16.0,
+            facing=True,
+        )
+    )
+    assert turn_big.kind == ActionKind.FOLD
+    assert turn_big.reason == "aqo_3bet_q_turn_fold_over_half"
+
+    river_half = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="river",
+            board=["Qh", "7c", "2d", "9s", "3c"],
+            pot=40.0,
+            to_call=20.0,
+            villain_street_bet=20.0,
+            facing=True,
+        )
+    )
+    assert river_half.kind == ActionKind.CALL
+    assert river_half.reason == "aqo_3bet_q_river_call_half"
+
+    river_big = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="river",
+            board=["Qh", "7c", "2d", "9s", "3c"],
+            pot=40.0,
+            to_call=21.0,
+            villain_street_bet=21.0,
+            facing=True,
+        )
+    )
+    assert river_big.kind == ActionKind.FOLD
+    assert river_big.reason == "aqo_3bet_q_river_fold_over_half"
+
+    turn_king = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="turn",
+            board=["Qh", "7c", "2d", "Kd"],
+            pot=30.0,
+            to_call=10.0,
+            villain_street_bet=10.0,
+            facing=True,
+        )
+    )
+    assert "aqo_3bet_q" not in turn_king.reason
+
+    pfr_flop = decide_pairs_ak_strategy(
+        _aqo_3bet_q_snap(
+            street="flop",
+            board=["Qh", "7c", "2d"],
+            pot=20.0,
+            to_call=10.0,
+            villain_street_bet=10.0,
+            facing=True,
+            pfr="2",
+        )
+    )
+    assert "aqo_3bet_q" not in pfr_flop.reason
+    assert pfr_flop.kind == ActionKind.RAISE
 
 
 def _raised_snap(
@@ -2906,6 +3282,17 @@ def test_turn_non_nut_one_card_straight_check_calls_pot():
     assert checked.kind == ActionKind.CHECK
     assert checked.reason == "one_card_straight_turn_check"
 
+    still_check_snap = _one_card_straight_snap(
+        hole=["8c", "2d"],
+        board=["6s", "7h", "9c", "Td"],
+        pot=40.0,
+        can_check=True,
+    )
+    still_check_snap.premium_top_set_flop_line = "check_check"
+    still_check = decide_pairs_ak_strategy(still_check_snap)
+    assert still_check.kind == ActionKind.CHECK
+    assert still_check.reason == "one_card_straight_turn_check"
+
     call = decide_pairs_ak_strategy(
         _one_card_straight_snap(
             hole=["8c", "2d"],
@@ -3141,3 +3528,27 @@ def test_river_one_card_straight_folds_raise_after_call_when_flush_on_board():
     )
     assert act.kind == ActionKind.FOLD
     assert act.reason == "one_card_straight_river_fold_raise_after_call_flush"
+
+
+def test_draw_does_not_delay_lead_after_flop_checks_through():
+    snap = HandSnapshot(
+        street="turn",
+        board_card_count=4,
+        pot=2.5,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        premium_top_set_flop_line="check_check",
+        hero_bb_limped_pot=False,
+        hero_saw_flop=True,
+        hero_defended_as_bb=True,
+        hero_hole_cards=["Jh", "Qc"],
+        board_cards=["Ac", "8s", "9h", "7s"],
+        seats={
+            "3": SeatSnapshot(anchor="3", occupied=True, stack=47.0, is_hero=False),
+            "6": SeatSnapshot(anchor="6", occupied=True, stack=79.0, is_hero=True),
+        },
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.CHECK
+    assert act.reason == "spec_draw_check"

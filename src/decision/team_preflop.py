@@ -11,7 +11,7 @@ line with any two cards (testing only).
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -114,7 +114,7 @@ def _scan_partner(
         ordered = [str(a) for a in seq]
     for anchor in ordered:
         seat = snapshot.seats.get(anchor)
-        if seat is None or not seat.occupied or seat.folded:
+        if seat is None or not seat.occupied:
             continue
         if _name_matches(seat, team):
             return seat
@@ -135,7 +135,7 @@ def _partner_seat(snapshot: HandSnapshot, team: TeamConfig) -> SeatSnapshot | No
     want = seq[(seq.index(hero_anchor) + team.partner_seat_offset) % len(seq)]
     seat = snapshot.seats.get(str(want))
     named = bool(team.partner_username)
-    if seat is not None and seat.occupied and not seat.folded:
+    if seat is not None and seat.occupied:
         if not named or _name_matches(seat, team):
             return seat
     if not team.allow_any_offset or not named:
@@ -354,6 +354,54 @@ def _hit_probability(cards_to_come: int, outs: int, unseen: int) -> float:
         miss *= max(0.0, (remaining - outs) / remaining)
     return 1.0 - miss
 
+def _without_partner_stack(snapshot: HandSnapshot, partner_anchor: str) -> HandSnapshot:
+    """Copy with the partner's stack zeroed — their chips are not winnable."""
+    seat = snapshot.seats.get(partner_anchor)
+    if seat is None or not seat.stack:
+        return snapshot
+    seats = dict(snapshot.seats)
+    seats[partner_anchor] = replace(seat, stack=0.0)
+    return replace(snapshot, seats=seats)
+
+
+def _set_odds_partner_blocked(
+    snapshot: HandSnapshot, peer: list[str] | None, team: TeamConfig, action: Action
+) -> Action | None:
+    """Set-odds call whose set outs the partner holds: refold at the reduced odds."""
+    if peer is None or action.kind != ActionKind.CALL:
+        return None
+    if "call_set_odds" not in action.reason:
+        return None
+    hole = snapshot.hero_hole_cards
+    key = hole_cards_key(hole)
+    if not key or len(key) != 2 or key[0] != key[1]:
+        return None
+    from src.poker.hand_eval import clean_set_mine_outs
+
+    total = clean_set_mine_outs(hole_cards=hole, board_cards=snapshot.board_cards)
+    if total <= 0:
+        return None
+    visible = {c.strip().lower() for c in hole + snapshot.board_cards}
+    peer_cards = {c.strip().lower() for c in peer}
+    rank_char = key[0].lower()
+    live = sum(
+        1
+        for suit in _SUITS
+        if (rank_char + suit) not in visible
+        and (rank_char + suit) not in peer_cards
+    )
+    if live >= total:
+        return None
+    if live <= 0:
+        return Action(ActionKind.FOLD, f"team_set_odds_blocked_{key}")
+    from src.decision.pairs_ak_strategy import _implied_win_pool
+
+    to_call = snapshot.to_call or 0.0
+    need = to_call * team.blocked_pair_odds * (total / live)
+    if need <= _implied_win_pool(snapshot, to_call) + 0.05:
+        return None
+    return Action(ActionKind.FOLD, f"team_set_odds_blocked_{key}")
+
 
 def _draw_blocked_override(
     snapshot: HandSnapshot, peer: list[str] | None, team: TeamConfig
@@ -565,20 +613,27 @@ def decide_team_preflop(
         peer = read_peer(team.partner_username)
     if not is_preflop_spot(snapshot):
         post_partner = _partner_seat(snapshot, team)
-        if post_partner is not None and not post_partner.folded and peer is not None:
-            special = _postflop_qq_vs_ak(snapshot, peer)
-            if special is not None:
-                return special
-            draw = _draw_blocked_override(snapshot, peer, team)
-            if draw is not None:
-                return draw
+        if post_partner is not None and not post_partner.folded:
+            pool_snap = _without_partner_stack(snapshot, post_partner.anchor)
+            if peer is not None:
+                special = _postflop_qq_vs_ak(pool_snap, peer)
+                if special is not None:
+                    return special
+                draw = _draw_blocked_override(pool_snap, peer, team)
+                if draw is not None:
+                    return draw
+            action = _fallback(pool_snap, fallback, "team_postflop")
+            blocked = _set_odds_partner_blocked(pool_snap, peer, team, action)
+            return blocked if blocked is not None else action
         return _fallback(snapshot, fallback, "team_postflop")
     if not _hero_name_ok(snapshot, team):
         return _fallback(snapshot, fallback, "team_hero_name_mismatch")
 
     partner = _partner_seat(snapshot, team)
-    if partner is None:
+    if partner is None and peer is None:
         return _fallback(snapshot, fallback, "team_no_partner")
+    if partner is None:
+        partner = SeatSnapshot(anchor="0", occupied=True)
     if partner.folded:
         return _fallback(snapshot, fallback, "team_partner_folded")
 

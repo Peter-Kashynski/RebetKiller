@@ -17,6 +17,9 @@ def test_human_act_delay_bounds():
     for _ in range(20):
         d = human_act_delay_s("turn", ActionKind.CHECK, strategy="pairs_ak")
         assert 0.5 <= d <= 2.0
+    for _ in range(20):
+        d = human_act_delay_s("turn", ActionKind.CHECK, strategy="team_vishy")
+        assert 0.5 <= d <= 2.0
     assert 1.0 <= human_act_delay_s("flop", ActionKind.FOLD) <= 2.0
     assert 0.0 <= human_act_delay_s("preflop", ActionKind.FOLD) <= 0.5
     for _ in range(10):

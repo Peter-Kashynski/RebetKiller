@@ -4,6 +4,7 @@ from src.poker.hand_eval import (
     hero_top_third_two_pair,
     hero_top_two_pair,
     hero_two_pair_both_hole_cards,
+    hero_two_pair_counterfeited,
 )
 from src.state.hand_state import HandSnapshot
 from src.state.seat_state import SeatSnapshot
@@ -18,6 +19,18 @@ def test_two_pair_requires_both_hole_cards():
     )
     assert not hero_two_pair_both_hole_cards(
         hole_cards=["7h", "7c"], board_cards=["7d", "2s", "9c"]
+    )
+
+
+def test_counterfeit_two_pair_lower_card_does_not_play():
+    assert hero_two_pair_counterfeited(
+        hole_cards=["10d", "4c"], board_cards=["6h", "Qh", "6d", "4h", "10c"]
+    )
+    assert not hero_two_pair_counterfeited(
+        hole_cards=["9h", "8h"], board_cards=["9c", "8d", "3s", "3h"]
+    )
+    assert not hero_two_pair_counterfeited(
+        hole_cards=["10d", "4c"], board_cards=["2h", "Qh", "2d", "4h", "10c"]
     )
 
 
@@ -961,6 +974,119 @@ def test_two_pair_turn_checks_when_flush_completes():
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.CHECK
     assert "two_pair_flush" in act.reason
+
+
+def test_counterfeit_two_pair_river_checks_and_folds():
+    snap = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=20.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=False,
+        premium_top_set_flop_line="check_check",
+        turn_street_check_through=True,
+        hero_hole_cards=["10d", "4c"],
+        board_cards=["6h", "Qh", "6d", "4h", "10c"],
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=40.0, is_hero=False),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True),
+        },
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.CHECK
+    assert act.reason == "pairs_ak_check_out"
+
+    facing = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=20.0,
+        hero_to_act=True,
+        to_call=10.0,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        premium_top_set_flop_line="check_check",
+        turn_street_check_through=True,
+        hero_hole_cards=["10d", "4c"],
+        board_cards=["6h", "Qh", "6d", "4h", "10c"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=40.0, street_bet=10.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True),
+        },
+    )
+    fold = decide_pairs_ak_strategy(facing)
+    assert fold.kind == ActionKind.FOLD
+    assert fold.reason == "pairs_ak_fold_out"
+
+
+def test_aq_second_pair_river_checks_and_folds_after_turn_checks_through():
+    snap = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=20.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=False,
+        turn_street_check_through=True,
+        hero_hole_cards=["Ah", "Qd"],
+        board_cards=["Qh", "7c", "Kd", "2s", "9h"],
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=40.0, is_hero=False),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True),
+        },
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.CHECK
+    assert act.reason == "aqo_passive_river_check"
+
+    facing = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=20.0,
+        hero_to_act=True,
+        to_call=10.0,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        turn_street_check_through=True,
+        hero_hole_cards=["Ah", "Qd"],
+        board_cards=["Qh", "7c", "Kd", "2s", "9h"],
+        seats={
+            "1": SeatSnapshot(
+                anchor="1", occupied=True, stack=40.0, street_bet=10.0, is_hero=False
+            ),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True),
+        },
+    )
+    fold = decide_pairs_ak_strategy(facing)
+    assert fold.kind == ActionKind.FOLD
+    assert fold.reason == "aqo_passive_river_fold"
+
+
+def test_paired_two_pair_river_leads_after_turn_checks_through():
+    snap = HandSnapshot(
+        street="river",
+        board_card_count=5,
+        pot=20.0,
+        hero_to_act=True,
+        action_labels=["FOLD", "CHECK", "BET"],
+        check_call_mode="check",
+        opponent_checked=False,
+        turn_street_check_through=True,
+        hero_hole_cards=["9h", "8h"],
+        board_cards=["9c", "8d", "3s", "3h", "2c"],
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=40.0, is_hero=False),
+            "2": SeatSnapshot(anchor="2", occupied=True, stack=80.0, is_hero=True),
+        },
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.BET_POT_PERCENT
+    assert act.raise_pot_percent == 50
+    assert act.reason == "delay_lead_river_bet_50"
 
 
 def test_weak_two_pair_four_way_turn_still_checks():

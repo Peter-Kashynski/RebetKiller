@@ -27,6 +27,12 @@ def uses_human_delay(strategy: str, *, watch: bool) -> bool:
     return strategy in HUMAN_DELAY_STRATEGIES and not watch
 
 
+def _uses_pairs_ak_check_delay(strategy: str | None) -> bool:
+    if strategy is None:
+        return False
+    return strategy in ("pairs_ak", "pairs_Axs_54s+") or strategy.startswith("team_")
+
+
 def human_act_delay_s(
     street: str,
     kind: ActionKind,
@@ -48,11 +54,11 @@ def human_act_delay_s(
             ActionKind.BET_POT_PERCENT,
         ):
             return random.uniform(0.5, 3.0)
-        if kind == ActionKind.CHECK and strategy in ("pairs_ak", "pairs_Axs_54s+"):
+        if kind == ActionKind.CHECK and _uses_pairs_ak_check_delay(strategy):
             return random.uniform(0.5, 3.0)
 
     if kind == ActionKind.CHECK:
-        if strategy in ("pairs_ak", "pairs_Axs_54s+"):
+        if _uses_pairs_ak_check_delay(strategy):
             return random.uniform(0.5, 2.0)
         return random.uniform(0.0, 1.0)
     if kind == ActionKind.FOLD:

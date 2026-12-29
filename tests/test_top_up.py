@@ -88,6 +88,32 @@ def test_needs_top_up_below_threshold():
     assert not needs_top_up(_snap(stack=80.0), cfg)
 
 
+def test_needs_top_up_80_max_table():
+    cfg = TopUpConfig(buy_in_chips=80.0, threshold=0.9)
+    assert needs_top_up(_snap(stack=71.9), cfg)
+    assert not needs_top_up(_snap(stack=72.0), cfg)
+    assert not needs_top_up(_snap(stack=79.0), cfg)
+    assert not needs_top_up(_snap(stack=79.5), cfg)
+    assert not needs_top_up(_snap(stack=80.0), cfg)
+
+
+def test_80_max_near_full_stack_does_not_leave():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=80.0, threshold=0.9)
+    )
+    runner.remember_table_buy_in(80.0)
+    reader = MagicMock()
+    snap = _snap(stack=79.5, hero_folded=True, hero_to_act=False)
+    with patch("src.actuation.top_up.leave_seat_visible", return_value=True), patch(
+        "src.actuation.top_up.take_seat_visible", return_value=False
+    ), patch(
+        "src.actuation.top_up.read_intended_stack_max_buy_in", return_value=None
+    ):
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is False
+    assert runner.phase == "idle"
+
+
 def test_needs_top_up_no_stack():
     cfg = TopUpConfig()
     assert not needs_top_up(_snap(stack=None), cfg)
@@ -326,6 +352,19 @@ def test_infer_buy_in_keeps_smaller_tables():
     assert infer_table_buy_in_from_stacks([24.0, 18.5], fallback=25.0) == 25.0
     assert infer_table_buy_in_from_stacks([48.0, 31.0], fallback=50.0) == 50.0
     assert infer_table_buy_in_from_stacks([70.0, 48.0], fallback=50.0) == 50.0
+
+
+def test_infer_buy_in_80_max_table():
+    assert infer_table_buy_in_from_stacks([80.0, 76.5, 42.0], fallback=80.0) == 80.0
+    assert infer_table_buy_in_from_stacks([80.0, 95.0], fallback=80.0) == 80.0
+    assert (
+        infer_table_buy_in_from_stacks(
+            [80.0, 79.5, 44.1, 26.92, 20.84], fallback=80.0
+        )
+        == 80.0
+    )
+    # A 100-max fallback would treat these 80-chip stacks as a 100-max table.
+    assert infer_table_buy_in_from_stacks([80.0, 76.5, 42.0], fallback=100.0) == 100.0
 
 
 def test_seated_short_stack_learns_100_and_leaves():

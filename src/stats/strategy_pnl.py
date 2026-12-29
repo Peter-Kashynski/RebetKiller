@@ -258,6 +258,9 @@ def _day_bucket(iso: str) -> str:
 
 
 _SCREENSHOT_EMBED_MAX_BYTES = 1_500_000
+# Keep table captures near native size; only shrink unusually large frames.
+_SCREENSHOT_EMBED_MAX_EDGE = 1920
+_SCREENSHOT_JPEG_QUALITY = 92
 
 
 def _screenshot_data_url(relative_path: str | None) -> str | None:
@@ -273,9 +276,12 @@ def _screenshot_data_url(relative_path: str | None) -> str | None:
         from PIL import Image
 
         img = Image.open(BytesIO(data)).convert("RGB")
-        img.thumbnail((960, 960))
+        img.thumbnail(
+            (_SCREENSHOT_EMBED_MAX_EDGE, _SCREENSHOT_EMBED_MAX_EDGE),
+            Image.Resampling.LANCZOS,
+        )
         buf = BytesIO()
-        img.save(buf, format="JPEG", quality=72, optimize=True)
+        img.save(buf, format="JPEG", quality=_SCREENSHOT_JPEG_QUALITY, optimize=True)
         encoded = base64.b64encode(buf.getvalue()).decode("ascii")
         return f"data:image/jpeg;base64,{encoded}"
     except Exception:

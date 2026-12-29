@@ -48,6 +48,8 @@ class HandTracker:
     _last_dealt_hole_key: tuple[str, ...] | None = None
     _hand_narrative: list[str] = field(default_factory=list)
     preflop_raiser_anchor: str | None = None
+    preflop_3bet: bool = False
+    _preflop_raise_count: int = 0
     premium_top_set_flop_line: str | None = None
     turn_street_check_through: bool = False
     _flop_had_street_bet: bool = False
@@ -430,6 +432,7 @@ class HandTracker:
             )
             events.extend(seat_events)
             self._update_preflop_raiser(seat_events, street=street)
+            self._latch_preflop_3bet_from_tiers(raw, street=street)
 
         if street == "preflop":
             from src.poker.position_8max import (
@@ -470,6 +473,7 @@ class HandTracker:
             occupied_seat_count=raw.occupied_seat_count,
             acting_seat_anchor=raw.acting_seat_anchor,
             preflop_raiser_anchor=self.preflop_raiser_anchor,
+            preflop_3bet=self.preflop_3bet,
             premium_top_set_flop_line=self.premium_top_set_flop_line,
             turn_street_check_through=self.turn_street_check_through,
             hero_turn_wager_line=self.hero_turn_wager_line,
@@ -528,6 +532,19 @@ class HandTracker:
                 self.preflop_raiser_anchor = ev.seat_anchor
             elif kind == "bet":
                 self.preflop_raiser_anchor = ev.seat_anchor
+            if kind in ("raise", "bet"):
+                self._preflop_raise_count += 1
+                if self._preflop_raise_count >= 2:
+                    self.preflop_3bet = True
+
+    def _latch_preflop_3bet_from_tiers(self, snap: HandSnapshot, *, street: str) -> None:
+        if street != "preflop" or self.preflop_3bet:
+            return
+        from src.poker.position_8max import infer_bb_size, preflop_raise_tiers
+
+        bb = infer_bb_size(snap) or 1.0
+        if len(preflop_raise_tiers(snap, bb_size=bb, include_folded=True)) >= 2:
+            self.preflop_3bet = True
 
     def _append_hand_narrative(self, ev: HandLogEvent) -> None:
         if not self._hand_open:
@@ -829,6 +846,8 @@ class HandTracker:
 
     def _reset_hand_trackers(self, *, seed_blinds: bool = False) -> None:
         self.preflop_raiser_anchor = None
+        self.preflop_3bet = False
+        self._preflop_raise_count = 0
         self.premium_top_set_flop_line = None
         self.turn_street_check_through = False
         self._flop_had_street_bet = False

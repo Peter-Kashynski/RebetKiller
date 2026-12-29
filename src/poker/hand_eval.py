@@ -921,6 +921,23 @@ def hero_two_pair_both_hole_cards(
     return r0 in board and r1 in board
 
 
+def hero_two_pair_counterfeited(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> bool:
+    """Board pair higher than hero's lower hole pair; that lower pair does not play."""
+    if not hero_two_pair_both_hole_cards(
+        hole_cards=hole_cards, board_cards=board_cards
+    ):
+        return False
+    r0, r1 = card_rank(hole_cards[0]), card_rank(hole_cards[1])
+    if r0 is None or r1 is None:
+        return False
+    hole = {r0, r1}
+    low = min(r0, r1)
+    counts = Counter(_board_ranks(board_cards))
+    return any(rank not in hole and n >= 2 and rank > low for rank, n in counts.items())
+
+
 def hero_top_two_pair(*, hole_cards: list[str], board_cards: list[str]) -> bool:
     """Both hole cards pair the two highest distinct board ranks."""
     if not hero_two_pair_both_hole_cards(

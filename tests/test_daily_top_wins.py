@@ -311,3 +311,45 @@ def test_oversized_png_screenshot_still_lists_after_compress(tmp_path, monkeypat
     assert wins[0]["profit_bb"] == 73.71
     assert wins[0]["screenshot_data_url"]
     assert wins[0]["screenshot_data_url"].startswith("data:image/jpeg;base64,")
+
+
+def test_gallery_screenshot_keeps_native_table_resolution(tmp_path, monkeypatch):
+    import base64
+    from io import BytesIO
+
+    import pytest
+
+    Image = pytest.importorskip("PIL.Image")
+    import src.stats.strategy_pnl as spnl
+
+    shot_rel = "runs/hand_shots/team_robjungle/hand_1.png"
+    shot_path = tmp_path / shot_rel
+    shot_path.parent.mkdir(parents=True)
+    Image.new("RGB", (1427, 611), (20, 80, 40)).save(shot_path, format="PNG")
+
+    log = tmp_path / "team_robjungle.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "event": "hand_pnl",
+                "strategy": "team_robjungle",
+                "ts": "2026-12-28T22:03:02+00:00",
+                "profit_chips": 55.98,
+                "profit_bb": 111.96,
+                "bb_size": 0.5,
+                "hand_max_pot": 85.34,
+                "hero_invested_chips": 35.73,
+                "hand_number": 1,
+                "win_screenshot": shot_rel,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(spnl, "ROOT", tmp_path)
+    wins = aggregate_strategy_pnl_paths([log]).daily_top_wins()["2026-12-28"]
+    url = wins[0]["screenshot_data_url"]
+    assert url is not None
+    raw = base64.b64decode(url.split(",", 1)[1])
+    embedded = Image.open(BytesIO(raw))
+    assert embedded.size == (1427, 611)
