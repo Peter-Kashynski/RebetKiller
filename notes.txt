@@ -1,6 +1,9 @@
 Open named terminals (Command, Chrome, Brave, BravePrivate, Vivaldi, Edge):
   .\tools\ot.ps1
 
+Start all browsers (Chrome :9222, Brave :9223, BravePrivate :9224, Vivaldi :9225, Edge :9226):
+  .\tools\ob.ps1
+
 Restart bots (stop old python + clear terminal + start) — run IN the Chrome/Brave/Private/Vivaldi/Edge terminal tab:
 
   .\tools\rc.ps1          Chrome
@@ -19,4 +22,4 @@ After sleep / lock screen (timed out, not on table):
   1. Wake PC — open each debug browser (Chrome :9222, Brave :9223, Private :9224, Vivaldi :9225, Edge :9226).
   2. In each tab: open the table / lobby if ReBet kicked you; leave the table visible.
   3. Restart bots: .\tools\ra.ps1
-  If a browser was closed: .\tools\launch_chrome_cdp.ps1 (or launch_brave*_cdp.ps1 / launch_vivaldi_cdp.ps1 / launch_edge_cdp.ps1), log in, open table, then restart bot.
+  If a browser was closed: .\tools\ob.ps1, log in, open table, then restart bot.

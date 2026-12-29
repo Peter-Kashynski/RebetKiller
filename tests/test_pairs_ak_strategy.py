@@ -2962,7 +2962,7 @@ def _three_flush_snap(
     )
 
 
-def test_set_three_flush_calls_half_to_pot_and_folds_over_pot():
+def test_set_three_flush_calls_half_to_75_and_folds_over_75():
     call = decide_pairs_ak_strategy(
         _three_flush_snap(
             hole=["7h", "7d"],
@@ -2972,7 +2972,7 @@ def test_set_three_flush_calls_half_to_pot_and_folds_over_pot():
         )
     )
     assert call.kind == ActionKind.CALL
-    assert call.reason == "set_straight_3flush_call_half_to_pot"
+    assert call.reason == "set_straight_3flush_call_half_to_75pot"
 
     fold = decide_pairs_ak_strategy(
         _three_flush_snap(
@@ -2983,7 +2983,7 @@ def test_set_three_flush_calls_half_to_pot_and_folds_over_pot():
         )
     )
     assert fold.kind == ActionKind.FOLD
-    assert fold.reason == "set_straight_3flush_fold_over_pot"
+    assert fold.reason == "set_straight_3flush_fold_over_75pot"
 
 
 def test_straight_three_flush_raises_33_vs_small_bet():

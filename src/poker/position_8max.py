@@ -262,6 +262,7 @@ def _hero_unacted_bb_from_posts(snapshot: HandSnapshot) -> bool:
         max_live_villain > hb + 0.03
         and live_at_double >= 2
         and live_at_max == live_at_double
+        and hb >= 0.45
     ):
         return True
     return False

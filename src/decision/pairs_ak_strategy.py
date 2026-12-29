@@ -62,6 +62,7 @@ from src.poker.position_8max import (
     count_limpers,
     facing_3bet_after_hero_open,
     hero_is_big_blind_preflop,
+    _hero_unacted_bb_from_posts,
     hero_position_8max_with_fallback,
     hero_street_bet_amount,
     infer_bb_size,
@@ -344,10 +345,10 @@ def _decide_set_or_straight_three_flush(snapshot: HandSnapshot) -> Action | None
 
     pot = _pot(snapshot)
     to_call = snapshot.to_call or 0.0
-    if pot > 0.05 and to_call > pot + 0.05:
-        return Action(ActionKind.FOLD, f"{prefix}_fold_over_pot")
+    if pot > 0.05 and to_call > pot * 0.75 + 0.05:
+        return Action(ActionKind.FOLD, f"{prefix}_fold_over_75pot")
     if pot > 0.05 and to_call + 0.05 >= pot * 0.5:
-        return Action(ActionKind.CALL, f"{prefix}_call_half_to_pot")
+        return Action(ActionKind.CALL, f"{prefix}_call_half_to_75pot")
     return _raise_or_call(snapshot, 33, f"{prefix}_raise_33")
 
 
@@ -2209,7 +2210,8 @@ def _decide_ak_postflop(snapshot: HandSnapshot) -> Action:
 def _preflop_bb_size(snapshot: HandSnapshot) -> float:
     """BB still on the blind: that post is the BB, even if a 2bb open looks like BB."""
     layout = _load_table_layout(snapshot)
-    if snapshot.street == "preflop" and hero_is_big_blind_preflop(snapshot, layout):
+    bb_cue = hero_is_big_blind_preflop(snapshot, layout)
+    if snapshot.street == "preflop" and bb_cue:
         hb = hero_street_bet_amount(snapshot)
         vmax = 0.0
         for s in snapshot.seats.values():

@@ -172,7 +172,12 @@ def test_bb_min_open_detects_bb_from_posts_without_layout():
     assert act.reason == "bb_min_open_call_86s"
 
 
-def test_bb_min_open_sb_folded_callers_still_call_one_gapper():
+def test_bb_min_open_sb_folded_callers_still_call_one_gapper(monkeypatch):
+    monkeypatch.setattr(
+        "src.decision.pairs_ak_strategy._load_table_layout",
+        lambda _snap: TableLayout8(button_anchor=2),
+    )
+
     snap = _bb_vs_open(hole=["8h", "6h"], extra_caller=True)
     snap.seats["3"].folded = True
     snap.seats["3"].street_bet = None
@@ -186,7 +191,12 @@ def test_bb_min_open_sb_folded_callers_still_call_one_gapper():
     assert act.reason == "bb_min_open_call_86s"
 
 
-def test_bb_min_open_sb_folded_ak_3bets_and_aq_calls():
+def test_bb_min_open_sb_folded_ak_3bets_and_aq_calls(monkeypatch):
+    monkeypatch.setattr(
+        "src.decision.pairs_ak_strategy._load_table_layout",
+        lambda _snap: TableLayout8(button_anchor=2),
+    )
+
     ak = _bb_vs_open(hole=["As", "Kc"], extra_caller=True)
     ak.seats["3"].folded = True
     ak.seats["3"].street_bet = None

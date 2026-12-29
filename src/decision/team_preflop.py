@@ -42,6 +42,8 @@ class TeamConfig:
     fold_to_open_bb: float = 3.0
     squeeze_pct_pot: int = 50
     premium_reraise_pct_pot: int = 75
+    aa_short_caller_bb: float = 100.0
+    aa_short_caller_pct_pot: int = 50
     pair_implied_odds: float = 12.0
     blocked_pair_odds: float = 25.0
     blocked_draw_multiplier: float = 1.0
@@ -69,6 +71,8 @@ class TeamConfig:
             fold_to_open_bb=float(data.get("fold_to_open_bb", 3.0)),
             squeeze_pct_pot=int(data.get("squeeze_pct_pot", 50)),
             premium_reraise_pct_pot=int(data.get("premium_reraise_pct_pot", 75)),
+            aa_short_caller_bb=float(data.get("aa_short_caller_bb", 100.0)),
+            aa_short_caller_pct_pot=int(data.get("aa_short_caller_pct_pot", 50)),
             pair_implied_odds=float(data.get("pair_implied_odds", 12.0)),
             blocked_pair_odds=float(data.get("blocked_pair_odds", 25.0)),
             blocked_draw_multiplier=float(data.get("blocked_draw_multiplier", 1.0)),
@@ -634,6 +638,30 @@ def _aggressor(
     return _raise_pct(snapshot, team.squeeze_pct_pot, f"{role_reason}_squeeze_{raiser}")
 
 
+def _reraise_pct_vs_callers(
+    snapshot: HandSnapshot, partner: SeatSnapshot, bb: float, team: TeamConfig
+) -> int:
+    """AA: 50% pot when every caller behind is 100bb or shallower, else 75%."""
+    base = team.premium_reraise_pct_pot
+    if bb <= 0 or hole_cards_key(snapshot.hero_hole_cards) != "AA":
+        return base
+    cap = bb * team.aa_short_caller_bb
+    callers = 0
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded or seat.is_hero:
+            continue
+        if seat.anchor == partner.anchor:
+            continue
+        if (seat.street_bet or 0.0) <= bb + 0.02:
+            continue
+        callers += 1
+        if seat.stack is None or seat.stack > cap + 0.05:
+            return base
+    if callers == 0:
+        return base
+    return team.aa_short_caller_pct_pot
+
+
 def _premium(
     snapshot: HandSnapshot,
     partner: SeatSnapshot,
@@ -643,7 +671,9 @@ def _premium(
     role_reason: str,
 ) -> Action:
     if raiser == partner.anchor:
-        return _raise_pct(snapshot, team.premium_reraise_pct_pot, f"{role_reason}_3bet_75")
+        bb = infer_bb_size(snapshot) or 0.0
+        pct = _reraise_pct_vs_callers(snapshot, partner, bb, team)
+        return _raise_pct(snapshot, pct, f"{role_reason}_3bet_{pct}")
     if raiser is None:
         if _can_check(snapshot):
             return Action(ActionKind.CHECK, f"{role_reason}_limp_check")

@@ -38,5 +38,7 @@
   "fold_to_open_bb": 3.0,
   "pair_implied_odds": 12.0,
   "blocked_pair_odds": 25.0,
-  "blocked_draw_multiplier": 1.0
+  "blocked_draw_multiplier": 1.0,
+  "aa_short_caller_bb": 100.0,
+  "aa_short_caller_pct_pot": 50
 }
