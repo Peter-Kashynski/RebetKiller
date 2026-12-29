@@ -1754,9 +1754,11 @@ def _mine_pair_overpair_facing_aggression(
 ) -> Action | None:
     if not _facing_bet(snapshot):
         return None
+    street = snapshot.street
+    if street in ("turn", "river") and board_has_paired_rank(snapshot.board_cards):
+        return Action(ActionKind.FOLD, f"{prefix}_{street}_fold_paired")
     if _facing_a_raise(snapshot):
         return Action(ActionKind.FOLD, f"{prefix}_fold_raise")
-    street = snapshot.street
     if _bet_lte_half_pot(snapshot):
         return Action(ActionKind.CALL, f"{prefix}_{street}_call_half")
     return Action(ActionKind.FOLD, f"{prefix}_{street}_fold_over_half")
@@ -1776,7 +1778,7 @@ def _mine_pair_overpair_bet_pct(snapshot: HandSnapshot, *, pfr_checked: bool) ->
 
 
 def _decide_mine_pair_overpair(snapshot: HandSnapshot) -> Action:
-    """22–JJ overpair: call ≤½ pot, fold bigger bets and raises; half-pot leads later."""
+    """22–JJ overpair: call ≤½ pot (fold any turn/river bet on a paired board)."""
     prefix = "mine_overpair"
     limped = _limped_preflop_pot(snapshot)
     pfr_checked = _spec_pfr_checked_to_hero(snapshot)
