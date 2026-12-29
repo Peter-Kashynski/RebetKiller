@@ -48,6 +48,8 @@ from src.poker.hand_eval import (
     hero_one_card_board_trips,
     hero_pocket_overpair,
     hero_flush_blocker_tier,
+    hero_flush_nut_level,
+    hero_made_flush_suit,
     hero_pair_rank,
     hero_suited_suit,
     hero_top_bottom_two_pair,
@@ -753,6 +755,37 @@ def _spec_k_facing_raise_over_hero(snapshot: HandSnapshot, *, prefix: str) -> Ac
     if _spec_k_small_raise_over_hero_bet(snapshot):
         return _spec_call_all_in(snapshot, f"{prefix}_call_small_raise")
     return Action(ActionKind.FOLD, f"{prefix}_fold_raise")
+
+
+def _spec_two_card_unpaired_3flush(hole: list[str], board: list[str]) -> bool:
+    if board_has_paired_rank(board) or four_to_flush(board):
+        return False
+    suit = hero_made_flush_suit(hole_cards=hole, board_cards=board)
+    if suit is None:
+        return False
+    hole_n = sum(1 for c in hole if len(c) >= 2 and c.strip()[-1].lower() == suit)
+    board_n = sum(1 for c in board if len(c) >= 2 and c.strip()[-1].lower() == suit)
+    return hole_n >= 2 and board_n == 3
+
+
+def _spec_flush_facing_raise_over_bet(
+    snapshot: HandSnapshot, hole: list[str], board: list[str]
+) -> Action | None:
+    """Two-card flush, unpaired 3-flush: nuts/2nd nuts 3-bet 75%; worse call unless >3x."""
+    if not _facing_villain_raise_over_hero(snapshot):
+        return None
+    if not _spec_two_card_unpaired_3flush(hole, board):
+        return None
+    level = hero_flush_nut_level(hole_cards=hole, board_cards=board)
+    if level is None:
+        return None
+    if level <= 2:
+        return _raise_or_call(snapshot, 75, "spec_flush_xr_75")
+    hb = snapshot.hero_street_bet or 0.0
+    vmax = _villain_max_street_bet(snapshot)
+    if hb > 0.05 and vmax > 3.0 * hb + 0.05:
+        return Action(ActionKind.FOLD, "spec_flush_fold_raise_over_3x")
+    return Action(ActionKind.CALL, "spec_flush_call_raise")
 
 
 def _spec_k_facing_bet(snapshot: HandSnapshot, *, prefix: str) -> Action:
@@ -2446,6 +2479,9 @@ def _spec_flush_value_flop(
     hole: list[str],
     board: list[str],
 ) -> Action:
+    xr = _spec_flush_facing_raise_over_bet(snapshot, hole, board)
+    if xr is not None:
+        return xr
     if _facing_villain_raise_over_hero(snapshot):
         tier = hero_flush_blocker_tier(hole_cards=hole, board_cards=board)
         if tier == "king":
@@ -2470,6 +2506,9 @@ def _spec_flush_value_turn_river(
     hole: list[str],
     board: list[str],
 ) -> Action:
+    xr = _spec_flush_facing_raise_over_bet(snapshot, hole, board)
+    if xr is not None:
+        return xr
     pot = _pot(snapshot)
     stack = _hero_stack(snapshot)
     if snapshot.street == "turn":

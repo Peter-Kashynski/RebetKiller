@@ -1237,7 +1237,9 @@ def test_spec_k_4fl_calls_small_shove_folds_raise_and_big_shove():
             ),
         },
     )
-    assert decide_pairs_ak_strategy(big_xr).kind == ActionKind.FOLD
+    big_xr_act = decide_pairs_ak_strategy(big_xr)
+    assert big_xr_act.kind == ActionKind.CALL
+    assert big_xr_act.reason == "spec_flush_xr_75_call"
 
 
 def test_spec_sf_call_down_folds_overbet():

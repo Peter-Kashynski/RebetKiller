@@ -1,4 +1,4 @@
-from src.poker.hand_eval import hero_flush_blocker_tier
+from src.poker.hand_eval import hero_flush_blocker_tier, hero_flush_nut_level
 
 
 def test_flush_tier_ace_from_hole_not_board():
@@ -39,4 +39,44 @@ def test_flush_tier_none_without_made_flush():
             board_cards=["Ah", "Kh", "9h", "5h", "2c"],
         )
         == "none"
+    )
+
+
+def test_flush_nut_level_king_is_nuts_when_ace_on_board():
+    assert (
+        hero_flush_nut_level(
+            hole_cards=["Kd", "2d"],
+            board_cards=["Qs", "Ad", "6d", "7d", "4c"],
+        )
+        == 1
+    )
+
+
+def test_flush_nut_level_queen_is_second_when_ace_on_board():
+    assert (
+        hero_flush_nut_level(
+            hole_cards=["Qd", "2d"],
+            board_cards=["Ks", "Ad", "6d", "7d", "4c"],
+        )
+        == 2
+    )
+
+
+def test_flush_nut_level_king_is_second_when_ace_live():
+    assert (
+        hero_flush_nut_level(
+            hole_cards=["Kh", "Qh"],
+            board_cards=["9h", "6h", "7h", "2c", "3d"],
+        )
+        == 2
+    )
+
+
+def test_flush_nut_level_queen_worse_than_second_when_ace_live():
+    assert (
+        hero_flush_nut_level(
+            hole_cards=["Qh", "Jh"],
+            board_cards=["9h", "6h", "7h", "2c", "3d"],
+        )
+        == 3
     )

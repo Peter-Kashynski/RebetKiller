@@ -649,6 +649,34 @@ def hero_flush_blocker_tier(*, hole_cards: list[str], board_cards: list[str]) ->
     return "low"
 
 
+def _suited_ranks(cards: list[str], suit: str) -> list[int]:
+    out: list[int] = []
+    for c in cards:
+        if len(c) >= 2 and c.strip()[-1].lower() == suit:
+            r = card_rank(c)
+            if r is not None:
+                out.append(r)
+    return out
+
+
+def hero_flush_nut_level(*, hole_cards: list[str], board_cards: list[str]) -> int | None:
+    """1 = nuts, 2 = second nuts, using ranks still available as hole cards.
+
+    Suited board cards are skipped (Ad on the board makes Kd the nuts).
+    Requires two hole cards of the flush suit.
+    """
+    suit = hero_made_flush_suit(hole_cards=hole_cards, board_cards=board_cards)
+    if suit is None:
+        return None
+    hole_ranks = _suited_ranks(hole_cards, suit)
+    if len(hole_ranks) < 2:
+        return None
+    board_ranks = set(_suited_ranks(board_cards, suit))
+    high = max(hole_ranks)
+    better = sum(1 for r in range(high + 1, 15) if r not in board_ranks)
+    return better + 1
+
+
 def _rank_visible_count(rank: int, hole_cards: list[str], board_cards: list[str]) -> int:
     n = 0
     for c in hole_cards + board_cards:
