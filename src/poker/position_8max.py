@@ -133,11 +133,13 @@ def infer_button_from_blinds(snapshot: HandSnapshot) -> int | None:
         return None
     sb_seats = [s for s in posters if abs((s.street_bet or 0) - sb_amt) < 0.02]
     bb_seats = [s for s in posters if abs((s.street_bet or 0) - bb_amt) < 0.02]
-    if len(sb_seats) != 1 or len(bb_seats) != 1:
+    # Limpers sit at the BB amount, so several seats can match bb_amt.
+    # A unique SB post is still enough to place the button.
+    if len(sb_seats) != 1 or len(bb_seats) < 1:
         return None
 
     # 3-handed: the seat without a blind post is the button.
-    if len(seated) == 3:
+    if len(seated) == 3 and len(bb_seats) == 1:
         blind_anchors = {sb_seats[0].anchor, bb_seats[0].anchor}
         for s in seated:
             if s.anchor not in blind_anchors:
@@ -301,6 +303,13 @@ def hero_position_8max_with_fallback(
     # SB limp + BB both show bb in DOM → button inference fails; hero at bb with check = BB.
     if hb >= bb_size - 0.05 and villain_limped_to_bb(snapshot, bb_size=bb_size):
         return "BB"
+    # Unique SB post at half BB: hero is the small blind even if limpers match the BB.
+    if (
+        bb_size > 0.01
+        and abs(hb - bb_size * 0.5) <= 0.05
+        and _unraised_sb_bb_ladder_visible(snapshot)
+    ):
+        return "SB"
     return None
 
 
@@ -486,7 +495,8 @@ def _bb_from_open_vs_3bet_posts(
     hb = hero.street_bet or 0.0
     if abs(hb - open_or_bb) > 0.03:
         return None
-    if _is_plausible_bb(open_or_bb):
+    # 1.5 is a plausible BB, but after our 3bb open it is the open, not the blind.
+    if _is_plausible_bb(open_or_bb) and not snapshot.preflop_3bet:
         return None
     for mult in (4.0, 3.0, 3.5, 2.5, 2.0):
         cand = round(open_or_bb / mult, 2)

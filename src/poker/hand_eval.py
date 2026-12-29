@@ -759,20 +759,27 @@ def _straight_five_rank_sets() -> list[set[int]]:
     return sets
 
 
-def gutshot_straight_draw_outs(
+def _rank_dummy_card(rank: int, suit: str) -> str:
+    if rank == 10:
+        return f"10{suit}"
+    face = {11: "J", 12: "Q", 13: "K", 14: "A"}.get(rank, str(rank))
+    return f"{face}{suit}"
+
+
+def gutshot_completing_ranks(
     *, hole_cards: list[str], board_cards: list[str]
-) -> int:
-    """Single-card straight outs (e.g. wheel gutshot); both hole cards in the run."""
+) -> set[int]:
+    """Ranks that complete a both-hole-cards gutshot."""
     if has_made_straight(hole_cards=hole_cards, board_cards=board_cards):
-        return 0
+        return set()
     if straight_draw_outs(hole_cards=hole_cards, board_cards=board_cards) > 0:
-        return 0
+        return set()
     n_board = len(board_cards)
     if n_board not in (3, 4):
-        return 0
+        return set()
     hole_r = {card_rank(c) for c in hole_cards if card_rank(c) is not None}
     if len(hole_r) != 2:
-        return 0
+        return set()
     all_r = hole_r | set(_board_ranks(board_cards))
     paired = _hole_pair_rank_with_board(hole_cards, board_cards)
     completing_ranks: set[int] = set()
@@ -790,10 +797,119 @@ def gutshot_straight_draw_outs(
         ):
             continue
         completing_ranks.add(completing)
+    return completing_ranks
+
+
+def gutshot_straight_draw_outs(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> int:
+    """Single-card straight outs (e.g. wheel gutshot); both hole cards in the run."""
     outs = 0
-    for r in completing_ranks:
+    for r in gutshot_completing_ranks(hole_cards=hole_cards, board_cards=board_cards):
         outs += _straight_out_cards_remaining(r, hole_cards, board_cards)
     return outs
+
+
+def _board_has_other_two_card_straight(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> bool:
+    """True when some other two hole ranks make a two-card straight on this board."""
+    hero_r = frozenset(card_rank(c) for c in hole_cards if card_rank(c) is not None)
+    for r0, r1 in combinations(range(2, 15), 2):
+        if frozenset((r0, r1)) == hero_r:
+            continue
+        fake = [_rank_dummy_card(r0, "s"), _rank_dummy_card(r1, "h")]
+        if hero_two_card_straight(hole_cards=fake, board_cards=board_cards):
+            return True
+    return False
+
+
+def one_card_straight_completing_ranks(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> set[int]:
+    """Outs that make a straight with only one hole card, e.g. 9 on JT8."""
+    if has_made_straight(hole_cards=hole_cards, board_cards=board_cards):
+        return set()
+    n_board = len(board_cards)
+    if n_board not in (3, 4):
+        return set()
+    hole_r = {card_rank(c) for c in hole_cards if card_rank(c) is not None}
+    if len(hole_r) != 2:
+        return set()
+    board_r = set(_board_ranks(board_cards))
+    completing_ranks: set[int] = set()
+    for hole_rank in hole_r:
+        if hole_rank in board_r:
+            continue
+        known = board_r | {hole_rank}
+        for run in _straight_five_rank_sets():
+            if hole_rank not in run:
+                continue
+            missing = run - known
+            if len(missing) != 1:
+                continue
+            completing = next(iter(missing))
+            if completing in hole_r:
+                continue
+            if _straight_out_creates_four_liner_without_nut(
+                hole_cards=hole_cards,
+                board_cards=board_cards,
+                completing_rank=completing,
+            ):
+                continue
+            completing_ranks.add(completing)
+    return completing_ranks
+
+
+def one_card_straight_draw_outs(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> int:
+    outs = 0
+    for r in one_card_straight_completing_ranks(
+        hole_cards=hole_cards, board_cards=board_cards
+    ):
+        outs += _straight_out_cards_remaining(r, hole_cards, board_cards)
+    return outs
+
+
+def straight_draw_out_ranks(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> set[int]:
+    """Union of two-card and one-card straight-draw completing ranks."""
+    ranks = set(one_card_straight_completing_ranks(
+        hole_cards=hole_cards, board_cards=board_cards
+    ))
+    endpoints = _oesd_endpoint_ranks(hole_cards, board_cards)
+    if endpoints:
+        for r in endpoints:
+            if _straight_out_creates_four_liner_without_nut(
+                hole_cards=hole_cards, board_cards=board_cards, completing_rank=r
+            ):
+                continue
+            ranks.add(r)
+        return ranks
+    ranks |= gutshot_completing_ranks(hole_cards=hole_cards, board_cards=board_cards)
+    return ranks
+
+
+def one_card_draw_completes_other_two_card_straights(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> bool:
+    """One-card straight out that also completes other two-card straights."""
+    if flush_draw_outs(hole_cards=hole_cards, board_cards=board_cards) > 0:
+        return False
+    ranks = one_card_straight_completing_ranks(
+        hole_cards=hole_cards, board_cards=board_cards
+    )
+    if not ranks:
+        return False
+    for rank in ranks:
+        new_board = list(board_cards) + [_rank_dummy_card(rank, "c")]
+        if _board_has_other_two_card_straight(
+            hole_cards=hole_cards, board_cards=new_board
+        ):
+            return True
+    return False
 
 
 def has_open_ended_straight_draw(*, hole_cards: list[str], board_cards: list[str]) -> bool:
@@ -836,11 +952,9 @@ def speculative_combo_draw_outs(
 ) -> int:
     """Flush + straight outs (OESD or gutshot), deduped when flush + straight."""
     flush_o = flush_draw_outs(hole_cards=hole_cards, board_cards=board_cards)
-    straight_o = straight_draw_outs(hole_cards=hole_cards, board_cards=board_cards)
-    gutshot_o = gutshot_straight_draw_outs(
-        hole_cards=hole_cards, board_cards=board_cards
-    )
-    straight_total = straight_o + gutshot_o
+    straight_total = 0
+    for r in straight_draw_out_ranks(hole_cards=hole_cards, board_cards=board_cards):
+        straight_total += _straight_out_cards_remaining(r, hole_cards, board_cards)
     if straight_total > 0 and flush_o > 0:
         return straight_total + flush_o - straight_flush_draw_overlap_outs(
             hole_cards=hole_cards, board_cards=board_cards

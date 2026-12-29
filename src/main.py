@@ -24,7 +24,7 @@ from src.decision.timing import (
     human_act_delay_s,
     uses_human_delay,
 )
-from src.actuation.top_up import TopUpRunner, top_up_config_from_dom
+from src.actuation.top_up import TopUpRunner, top_up_config_from_dom, top_up_status_line
 from src.dom.rebet_reader import DomConfig, RebetDomReader
 from src.dom.snapshot_from_dom import snapshot_from_dom
 from src.state.hand_state import HandSnapshot
@@ -146,6 +146,12 @@ def run_loop(
     hand_stack_start: float | None = None
     console_preflop_lines: list[str] = []
     console_hand_postflop: bool = False
+    console_hand_holes: list[str] = []
+    console_preflop_raised: bool = False
+    console_preflop_fold_logged: bool = False
+    console_showdown_villains: list[tuple[str, list[str]]] = []
+    console_showdown_printed: bool = False
+    console_button_anchor: int | None = None
     from src.stats.win_screenshot import ShowdownShotBuffer
 
     showdown_shot_buf = ShowdownShotBuffer()
@@ -233,15 +239,14 @@ def run_loop(
                 f"· CDP {dom_reader.cfg.cdp_url} · Ctrl+C"
             )
             if top_up is not None:
-                bits: list[str] = []
-                if dom_cfg.top_up_enabled and dom_cfg.top_up_buy_in_chips > 0:
-                    bits.append(f"top-up < {dom_cfg.top_up_threshold:.0%}")
-                elif not dom_cfg.top_up_enabled:
-                    bits.append("no top-up")
-                if dom_cfg.min_players_at_table > 0:
-                    bits.append(f"fill ≥ {dom_cfg.min_players_at_table}")
-                if bits:
-                    print("  " + " · ".join(bits))
+                status = top_up_status_line(
+                    buy_in=dom_cfg.top_up_buy_in_chips,
+                    threshold=dom_cfg.top_up_threshold,
+                    min_players=dom_cfg.min_players_at_table,
+                    enabled=dom_cfg.top_up_enabled,
+                )
+                if status:
+                    print("  " + status)
         elif dom_first:
             print("DOM-first mode — Chrome page only (no screen vision).")
             mode = "on DOM change" if dom_on_change else f"fixed {fps} Hz"
@@ -286,6 +291,9 @@ def run_loop(
         nonlocal last_action_key, last_watch_key, act_ready_at
         nonlocal last_hero_turn_sig, last_delay_sig, preflop_deal_ready_at
         nonlocal hand_stack_start, console_preflop_lines, console_hand_postflop
+        nonlocal console_hand_holes, console_preflop_raised, console_preflop_fold_logged
+        nonlocal console_showdown_villains, console_showdown_printed
+        nonlocal console_button_anchor
         if dom_first:
             try:
                 from src.stats.profit_canvas import poll_canvas_pnl_reload_request
@@ -325,6 +333,26 @@ def run_loop(
 
             publish(team_cfg.account, snap.hero_hole_cards)
 
+        if not watch and not print_events:
+            from src.stats.hand_pnl_console import (
+                compact_showdown_console_line,
+                showdown_villain_hands,
+            )
+
+            from src.poker.position_8max import infer_button_from_blinds
+
+            btn = infer_button_from_blinds(snap)
+            if btn is not None:
+                console_button_anchor = btn
+            seen = showdown_villain_hands(snap, button_anchor=console_button_anchor)
+            if seen:
+                console_showdown_villains = seen
+                if not console_showdown_printed and not snap.hero_to_act:
+                    line = compact_showdown_console_line(seen)
+                    if line:
+                        print(line)
+                        console_showdown_printed = True
+
         top_up_paused = False
         top_up_just_completed = False
         if act_mode and not dry_run and top_up is not None and dom_reader is not None:
@@ -361,6 +389,14 @@ def run_loop(
                 hand_stack_start = _hero_stack_chips(snap)
                 console_preflop_lines = []
                 console_hand_postflop = False
+                console_hand_holes = (
+                    list(snap.hero_hole_cards) if len(snap.hero_hole_cards) >= 2 else []
+                )
+                console_preflop_raised = False
+                console_preflop_fold_logged = False
+                console_showdown_villains = []
+                console_showdown_printed = False
+                console_button_anchor = None
                 showdown_shot_buf.clear()
             elif ev.event == "hand_end":
                 preflop_deal_ready_at = time.monotonic() + PREFLOP_DEAL_GRACE_S
@@ -371,14 +407,26 @@ def run_loop(
                     else tracker.hero_saw_flop
                 )
                 from src.stats.hand_pnl_console import (
+                    compact_pnl_hole_cards,
+                    compact_preflop_recap_at_hand_end,
                     hand_pnl_console_line,
                     hand_pnl_console_visible,
                     hand_pnl_skip_top_up_artifact,
                 )
 
                 show_pnl_console = False
+                preflop_lines_to_print = list(console_preflop_lines)
+                holes_this_hand = list(console_hand_holes)
+                played_postflop = console_hand_postflop
+                showdown_villains_this_hand = list(console_showdown_villains)
+                showdown_already_printed = console_showdown_printed
                 console_preflop_lines = []
                 console_hand_postflop = False
+                console_hand_holes = []
+                console_preflop_raised = False
+                console_preflop_fold_logged = False
+                console_showdown_villains = []
+                console_showdown_printed = False
                 from src.poker.position_8max import infer_bb_size
 
                 end_stack = _hero_stack_chips(snap)
@@ -437,8 +485,15 @@ def run_loop(
                             )
                             and not skip_console_artifact
                         )
-                        if compact_end and show_pnl_console and console_preflop_lines:
-                            for line in console_preflop_lines:
+                        if (
+                            compact_end
+                            and show_pnl_console
+                            and compact_preflop_recap_at_hand_end(
+                                played_postflop=played_postflop,
+                                preflop_lines=preflop_lines_to_print,
+                            )
+                        ):
+                            for line in preflop_lines_to_print:
                                 print(line)
                         ts = _utc_ts()
                         pnl_payload = {
@@ -550,7 +605,25 @@ def run_loop(
                             log_file.write(json.dumps(pnl_payload) + "\n")
                             log_file.flush()
                         if compact_end and show_pnl_console:
-                            print(hand_pnl_console_line(profit_chips, bb))
+                            pnl_holes = compact_pnl_hole_cards(
+                                played_postflop=played_postflop,
+                                hole_cards=holes_this_hand,
+                            )
+                            print(
+                                hand_pnl_console_line(
+                                    profit_chips, bb, hole_cards=pnl_holes
+                                )
+                            )
+                        if compact_end and not showdown_already_printed:
+                            from src.stats.hand_pnl_console import (
+                                compact_showdown_console_line,
+                            )
+
+                            showdown_line = compact_showdown_console_line(
+                                showdown_villains_this_hand
+                            )
+                            if showdown_line:
+                                print(showdown_line)
                 if log_file:
                     try:
                         from src.stats.profit_canvas import (
@@ -561,12 +634,37 @@ def run_loop(
                     except OSError:
                         pass
                 hand_stack_start = None
+            if (
+                not watch
+                and not print_events
+                and ev.event == "seat_action"
+                and not snap.hero_folded
+            ):
+                from src.stats.hand_pnl_console import (
+                    compact_seat_action_console_line,
+                )
+
+                action_line = compact_seat_action_console_line(
+                    snap, ev, button_anchor=console_button_anchor
+                )
+                if action_line:
+                    if snap.street == "preflop" and not console_hand_postflop:
+                        console_preflop_lines.append(action_line)
+                    else:
+                        print(action_line)
             line = json.dumps({"source": source, **ev.to_dict()})
             if print_events:
                 print(line)
             if log_file:
                 log_file.write(line + "\n")
                 log_file.flush()
+
+        hand_ended = any(ev.event == "hand_end" for ev in events)
+        if (
+            not hand_ended
+            and len(snap.hero_hole_cards) >= 2
+        ):
+            console_hand_holes = list(snap.hero_hole_cards)
 
         watch_key = _snapshot_key(snap)
         if watch and watch_key != last_watch_key:
@@ -643,15 +741,29 @@ def run_loop(
         if print_events:
             _print_json(payload)
         elif compact_console:
-            holes = " ".join(snap.hero_hole_cards) if snap.hero_hole_cards else "?"
-            board = " ".join(snap.board_cards) if snap.board_cards else "—"
-            decision_line = (
-                f"→ {snap.street} {action.kind.value} ({action.reason}) "
-                f"| {holes} | board {board}"
+            from src.stats.hand_pnl_console import compact_decision_console_line
+
+            decision_line = compact_decision_console_line(
+                snap, action, button_anchor=console_button_anchor
             )
             if is_preflop_spot(snap):
-                if action.kind != ActionKind.FOLD:
+                from src.stats.hand_pnl_console import (
+                    compact_preflop_fold_console_visible,
+                )
+
+                show_preflop_fold = (
+                    action.kind == ActionKind.FOLD
+                    and compact_preflop_fold_console_visible(
+                        reason=action.reason,
+                        preflop_3bet=bool(snap.preflop_3bet),
+                        raised_this_hand=console_preflop_raised,
+                    )
+                )
+                if action.kind != ActionKind.FOLD or show_preflop_fold:
                     console_preflop_lines.append(decision_line)
+                console_preflop_fold_logged = show_preflop_fold
+                if action.kind == ActionKind.RAISE:
+                    console_preflop_raised = True
             else:
                 print(decision_line)
         if log_file:
@@ -672,7 +784,9 @@ def run_loop(
                 click_line = f"   {tag} {result.label or action.kind.value} ({ok})"
                 if print_events or console_hand_postflop or not is_preflop_spot(snap):
                     print(click_line)
-                elif compact_console and action.kind != ActionKind.FOLD:
+                elif compact_console and (
+                    action.kind != ActionKind.FOLD or console_preflop_fold_logged
+                ):
                     console_preflop_lines.append(click_line)
             if result is None or result.ok or action.kind not in (
                 ActionKind.RAISE,
@@ -693,7 +807,9 @@ def run_loop(
                 )
                 if print_events or console_hand_postflop or not is_preflop_spot(snap):
                     print(click_line)
-                elif compact_console and action.kind != ActionKind.FOLD:
+                elif compact_console and (
+                    action.kind != ActionKind.FOLD or console_preflop_fold_logged
+                ):
                     console_preflop_lines.append(click_line)
             tracker.note_premium_top_set_flop_action(
                 reason=action.reason, street=snap.street

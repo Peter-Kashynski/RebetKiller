@@ -39,6 +39,7 @@ class HandTracker:
     pot_ledger: float | None = None
     last_hero_street_bet: float | None = None
     last_hero_folded: bool = False
+    hero_folded_this_hand: bool = False
     last_opponent_folded: bool = False
     last_hero_checked: bool = False
     last_opponent_checked: bool = False
@@ -213,7 +214,14 @@ class HandTracker:
         board_cards = self._stabilize_board_cards(board_count, raw.board_cards)
         pot = self._ledger_pot(pot_dom, board_count=board_count)
 
-        if self._hand_open and board_count >= 3 and not raw.hero_folded:
+        if raw.hero_folded:
+            self.hero_folded_this_hand = True
+        if (
+            self._hand_open
+            and board_count >= 3
+            and not raw.hero_folded
+            and not self.hero_folded_this_hand
+        ):
             self.hero_saw_flop = True
 
         if board_count != self.last_board_count:
@@ -862,6 +870,7 @@ class HandTracker:
         self.hero_bb_this_hand = False
         self._bb_limped_pot_pending = False
         self.last_hero_folded = False
+        self.hero_folded_this_hand = False
         self.last_opponent_folded = False
         self.last_hero_checked = False
         self.last_opponent_checked = False
@@ -892,6 +901,7 @@ class HandTracker:
         self.pot_ledger = None
         self.last_hero_street_bet = None
         self.last_hero_folded = False
+        self.hero_folded_this_hand = False
         self.last_opponent_folded = False
         self.last_hero_checked = False
         self.last_opponent_checked = False

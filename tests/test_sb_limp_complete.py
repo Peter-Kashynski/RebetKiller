@@ -84,6 +84,39 @@ def test_sb_limp_half_bb_folds_trash(monkeypatch):
     assert act.reason == "pairs_ak_fold_out_of_range"
 
 
+def test_sb_limp_67o_completes_when_limpers_match_bb():
+    """Live miss: two seats at the BB hid the button, so SB 67o folded."""
+    snap = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=1.25,
+        hero_to_act=True,
+        to_call=0.25,
+        action_labels=["FOLD", "CALL", "RAISE"],
+        check_call_mode="call",
+        hero_hole_cards=["6h", "7s"],
+        hero_street_bet=0.25,
+        occupied_seat_count=4,
+        hero_defended_as_bb=True,
+        seats={
+            "1": SeatSnapshot(anchor="1", occupied=True, stack=21.11, folded=True),
+            "2": SeatSnapshot(
+                anchor="2",
+                occupied=True,
+                stack=99.75,
+                street_bet=0.25,
+                is_hero=True,
+                hole_cards=["6h", "7s"],
+            ),
+            "5": SeatSnapshot(anchor="5", occupied=True, stack=3.3, street_bet=0.5),
+            "8": SeatSnapshot(anchor="8", occupied=True, stack=5.0, street_bet=0.5),
+        },
+    )
+    act = decide_pairs_ak_strategy(snap)
+    assert act.kind == ActionKind.CALL
+    assert act.reason == "sb_limp_complete_call_76o"
+
+
 def test_sb_facing_bb_raise_reverts_to_old_range(monkeypatch):
     monkeypatch.setattr(
         "src.decision.pairs_ak_strategy._load_table_layout",

@@ -42,6 +42,7 @@ from src.poker.hand_eval import (
     hero_bottom_end_one_card_straight,
     river_boat_outs,
     speculative_combo_draw_outs,
+    one_card_draw_completes_other_two_card_straights,
     has_set_on_board,
     clean_set_mine_outs,
     hero_one_card_board_trips,
@@ -83,6 +84,7 @@ from src.strategy.pairs_ak_ranges import (
     SHORT_JAM_PREFLOP_CALL,
     SMALL_PAIR_CALL_MULTIPLIER,
     SUITED_CONNECTOR_CALL_MULTIPLIER,
+    ONE_CARD_SHARED_STRAIGHT_ODDS_MULT,
     SPEC_DRAW_ODDS_STRICTNESS,
     HandBucket,
     classify_hand,
@@ -165,7 +167,12 @@ def speculative_spec_draw_call_ok(snapshot: HandSnapshot) -> bool:
     if p <= 0.0:
         return False
     pool = _implied_win_pool(snapshot, to_call)
-    min_pool = (to_call / p) * SPEC_DRAW_ODDS_STRICTNESS
+    strictness = SPEC_DRAW_ODDS_STRICTNESS
+    if one_card_draw_completes_other_two_card_straights(
+        hole_cards=hole, board_cards=board
+    ):
+        strictness *= ONE_CARD_SHARED_STRAIGHT_ODDS_MULT
+    min_pool = (to_call / p) * strictness
     return pool + 0.05 >= min_pool
 
 
@@ -2561,6 +2568,109 @@ def _decide_spec_combo_draw_line(
     return Action(ActionKind.FOLD, f"{prefix}_draw_fold")
 
 
+def _board_top_rank(board: list[str]) -> int | None:
+    ranks = [card_rank(c) for c in board]
+    ranks = [r for r in ranks if r is not None]
+    return max(ranks) if ranks else None
+
+
+def _hero_top_pair_kicker(snapshot: HandSnapshot) -> int | None:
+    """Kicker when one hole card pairs the highest board rank. Sets and two pair stay out."""
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if pocket_pair_rank(hole) is not None:
+        return None
+    if has_set_on_board(hole_cards=hole, board_cards=board):
+        return None
+    if hero_two_pair_both_hole_cards(hole_cards=hole, board_cards=board):
+        return None
+    if has_made_straight(hole_cards=hole, board_cards=board):
+        return None
+    if has_made_flush(hole_cards=hole, board_cards=board):
+        return None
+    top = _board_top_rank(board)
+    if top is None:
+        return None
+    hole_ranks = [card_rank(c) for c in hole]
+    if top not in hole_ranks:
+        return None
+    kickers = [r for r in hole_ranks if r is not None and r != top]
+    if len(kickers) != 1:
+        return None
+    return kickers[0]
+
+
+def _top_pair_fourth_kicker_or_better(snapshot: HandSnapshot) -> bool:
+    """A/K/Q/J kicker on a ten: JT on 24T yes, T8 on 358 no."""
+    pair_kicker = _hero_top_pair_kicker(snapshot)
+    if pair_kicker is None:
+        return False
+    top = _board_top_rank(snapshot.board_cards)
+    if top is None:
+        return False
+    better = [r for r in range(14, 1, -1) if r != top]
+    if len(better) < 4:
+        return True
+    return pair_kicker >= better[3]
+
+
+def _top_pair_scary_board(snapshot: HandSnapshot) -> bool:
+    board = snapshot.board_cards
+    return four_to_flush(board) or four_to_straight(board)
+
+
+def _top_pair_small_jam_call(snapshot: HandSnapshot) -> bool:
+    """Heads-up: call a small jam over our bet, e.g. 15 over 10."""
+    if not _postflop_heads_up_in_hand(snapshot):
+        return False
+    hb = snapshot.hero_street_bet or 0.0
+    if hb <= 0.05:
+        return False
+    vmax = _villain_max_street_bet(snapshot)
+    return vmax <= 1.5 * hb + 0.05
+
+
+def _decide_limped_top_pair(snapshot: HandSnapshot) -> Action | None:
+    """Limped-pot top pair: half-pot value with a J+ kicker; tight calls facing bets."""
+    if snapshot.street == "preflop" or not _limped_preflop_pot(snapshot):
+        return None
+    if _hero_top_pair_kicker(snapshot) is None:
+        return None
+
+    prefix = "limped_top_pair"
+    players = _players_still_in(snapshot)
+    street = snapshot.street
+    strong = _top_pair_fourth_kicker_or_better(snapshot)
+
+    if _facing_bet(snapshot):
+        if _facing_villain_raise_over_hero(snapshot):
+            if _top_pair_small_jam_call(snapshot):
+                return Action(ActionKind.CALL, f"{prefix}_call_small_jam")
+            return Action(ActionKind.FOLD, f"{prefix}_fold_raise")
+        if street in ("turn", "river"):
+            return Action(ActionKind.FOLD, f"{prefix}_{street}_fold_bet")
+        if players >= 4:
+            return Action(ActionKind.FOLD, f"{prefix}_flop_fold_multiway")
+        if _bet_lte_half_pot(snapshot):
+            return Action(ActionKind.CALL, f"{prefix}_flop_call_half")
+        return Action(ActionKind.FOLD, f"{prefix}_flop_fold_over_half")
+
+    if street == "river":
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, f"{prefix}_river_check")
+        return Action(ActionKind.FOLD, f"{prefix}_river_fold")
+
+    if street == "turn":
+        if players >= 4 or _top_pair_scary_board(snapshot) or not strong:
+            if _can_check(snapshot):
+                return Action(ActionKind.CHECK, f"{prefix}_turn_check")
+            return Action(ActionKind.FOLD, f"{prefix}_turn_fold")
+        return _bet_or_check(snapshot, 50, f"{prefix}_turn_bet_half")
+
+    if street == "flop" and strong:
+        return _bet_or_check(snapshot, 50, f"{prefix}_flop_bet_half")
+    return None
+
+
 def _decide_suited_connector_postflop(snapshot: HandSnapshot) -> Action:
     hole, board = snapshot.hero_hole_cards, snapshot.board_cards
     dp = _decide_board_trips_and_dp_boat(snapshot)
@@ -2576,6 +2686,10 @@ def _decide_suited_connector_postflop(snapshot: HandSnapshot) -> Action:
     two_pair = _decide_hero_two_pair(snapshot)
     if two_pair is not None:
         return two_pair
+
+    top_pair = _decide_limped_top_pair(snapshot)
+    if top_pair is not None:
+        return top_pair
 
     if _spec_four_straight_board_without_top(hole, board):
         return _checkdown_action(snapshot, prefix="spec_straight_4board_no_top")
@@ -2934,6 +3048,9 @@ def _decide_out_of_range_postflop(snapshot: HandSnapshot) -> Action | None:
         return _decide_spec_made_straight(snapshot)
     if has_made_flush(hole_cards=hole, board_cards=board):
         return _decide_spec_made_flush(snapshot)
+    top_pair = _decide_limped_top_pair(snapshot)
+    if top_pair is not None:
+        return top_pair
     if _hero_bb_limped_spec_line(snapshot):
         return _decide_suited_connector_postflop(snapshot)
     if _hero_defended_from_big_blind(snapshot):

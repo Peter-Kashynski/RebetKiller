@@ -19,8 +19,11 @@ PAYOUT_POLL_INTERVAL_S = 0.12
 WIN_SCREENSHOT_DELAY_S = 0.0
 # Big-win gallery: let ReBet flip the river / winner UI before CDP capture.
 BIG_WIN_SCREENSHOT_SETTLE_S = 1.0
+# Rank labels often appear before hole cards flip. Wait, then keep a fallback.
+BIG_WIN_OPPONENT_CARD_WAIT_S = 6.0
 BIG_WIN_BOARD_POLL_ATTEMPTS = 10
 BIG_WIN_BOARD_POLL_INTERVAL_S = 0.15
+BIG_WIN_CARD_POLL_ATTEMPTS = 40
 
 
 def _board_fully_dealt(snap: HandSnapshot) -> bool:
@@ -61,6 +64,30 @@ def _seats_showing_hole_cards(snap: HandSnapshot) -> int:
     return sum(
         1 for seat in snap.seats.values() if len(seat.hole_cards) >= 2
     )
+
+
+def opponent_hole_cards_visible(snap: HandSnapshot) -> bool:
+    """At least one opponent has both hole cards face-up."""
+    if len(snap.opponent_hole_cards) >= 2:
+        return True
+    return any(
+        (not seat.is_hero) and len(seat.hole_cards) >= 2
+        for seat in snap.seats.values()
+    )
+
+
+def showdown_should_reveal_opponent_cards(snap: HandSnapshot) -> bool:
+    """Completed board with an opponent still in — cards should flip."""
+    if snap.hero_folded or not _board_fully_dealt(snap):
+        return False
+    if not snap.seats:
+        return True
+    live_opponents = [
+        seat
+        for seat in snap.seats.values()
+        if seat.occupied and not seat.is_hero and not seat.folded and not seat.away
+    ]
+    return len(live_opponents) >= 1
 
 
 def river_showdown_both_hands_visible(snap: HandSnapshot) -> bool:
@@ -182,7 +209,8 @@ def _looks_like_next_hand_preflop(snap: HandSnapshot) -> bool:
     return snap.street == "preflop"
 
 
-def big_win_screenshot_frame_ready(snap: HandSnapshot) -> bool:
+def big_win_screenshot_fallback_ready(snap: HandSnapshot) -> bool:
+    """Showdown / payout frame even if opponent cards are still face-down."""
     if _looks_like_next_hand_preflop(snap):
         return False
     if not _board_fully_dealt(snap):
@@ -194,8 +222,28 @@ def big_win_screenshot_frame_ready(snap: HandSnapshot) -> bool:
     return hand_reached_showdown(snap) and table_showdown_frame_ready(snap)
 
 
+def big_win_screenshot_frame_ready(snap: HandSnapshot) -> bool:
+    """Preferred gallery frame: opponent cards up, or a fold-win payout."""
+    if not big_win_screenshot_fallback_ready(snap):
+        return False
+    if opponent_hole_cards_visible(snap):
+        return True
+    if showdown_should_reveal_opponent_cards(snap):
+        return False
+    return True
+
+
 def _buffer_frame_score(snap: HandSnapshot) -> int:
-    if rebet_payout_frame_ready(snap):
+    cards = opponent_hole_cards_visible(snap)
+    payout = rebet_payout_frame_ready(snap)
+    if cards and payout:
+        return 5
+    if cards and (
+        dashboard_showdown_capture_ready(snap)
+        or (hand_reached_showdown(snap) and showdown_frame_ready(snap))
+    ):
+        return 4
+    if payout:
         return 3
     if dashboard_showdown_capture_ready(snap):
         return 2
@@ -262,6 +310,8 @@ def buffer_showdown_screenshot(
     )
     if observer_showdown:
         score = 2 if test_ready else 0
+        if test_ready and opponent_hole_cards_visible(snap):
+            score = 4
         test_frame = test_ready
     else:
         test_frame = test_ready
@@ -273,10 +323,19 @@ def buffer_showdown_screenshot(
         buf.hand_number = hand_number
     if buf.ready_since is None:
         buf.ready_since = time.monotonic()
+    elapsed = time.monotonic() - buf.ready_since
     # ReBet often shows WINNER while the river is still face-down.
-    if time.monotonic() - buf.ready_since < BIG_WIN_SCREENSHOT_SETTLE_S:
+    if elapsed < BIG_WIN_SCREENSHOT_SETTLE_S:
         return
     if not _board_fully_dealt(snap):
+        return
+    cards_visible = opponent_hole_cards_visible(snap)
+    expect_cards = observer_showdown or showdown_should_reveal_opponent_cards(snap)
+    if (
+        expect_cards
+        and not cards_visible
+        and elapsed < BIG_WIN_SCREENSHOT_SETTLE_S + BIG_WIN_OPPONENT_CARD_WAIT_S
+    ):
         return
     if score <= buf.frame_score:
         return
@@ -306,17 +365,19 @@ def capture_big_win_screenshot(
     hand_number: int | None,
     ts: str,
 ) -> str | None:
-    """Wait for the river to flip, then capture. Skip if the next deal is already out."""
+    """Wait for opponent cards to flip, then capture. Skip if the next deal is out."""
     from src.dom.snapshot_from_dom import snapshot_from_dom
 
     if BIG_WIN_SCREENSHOT_SETTLE_S > 0:
         time.sleep(BIG_WIN_SCREENSHOT_SETTLE_S)
-    for _ in range(BIG_WIN_BOARD_POLL_ATTEMPTS):
+    fallback_ready = False
+    polls = BIG_WIN_BOARD_POLL_ATTEMPTS + BIG_WIN_CARD_POLL_ATTEMPTS
+    for _ in range(polls):
         dom = reader.read()
         if dom:
             snap = snapshot_from_dom(dom)
             if _looks_like_next_hand_preflop(snap):
-                return None
+                break
             if big_win_screenshot_frame_ready(snap):
                 return capture_win_screenshot(
                     reader,
@@ -325,9 +386,27 @@ def capture_big_win_screenshot(
                     ts=ts,
                     delay_s=0,
                 )
+            if big_win_screenshot_fallback_ready(snap):
+                fallback_ready = True
         if BIG_WIN_BOARD_POLL_INTERVAL_S > 0:
             time.sleep(BIG_WIN_BOARD_POLL_INTERVAL_S)
-    return None
+    if not fallback_ready:
+        return None
+    dom = reader.read()
+    if not dom:
+        return None
+    snap = snapshot_from_dom(dom)
+    if _looks_like_next_hand_preflop(snap):
+        return None
+    if not big_win_screenshot_fallback_ready(snap):
+        return None
+    return capture_win_screenshot(
+        reader,
+        log_path=log_path,
+        hand_number=hand_number,
+        ts=ts,
+        delay_s=0,
+    )
 
 
 def capture_win_screenshot(

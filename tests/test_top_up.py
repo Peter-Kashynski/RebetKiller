@@ -5,9 +5,11 @@ from src.actuation.top_up import (
     SHORT_TABLE_REJOIN_COOLDOWN_S,
     TopUpConfig,
     TopUpRunner,
+    format_dollars,
     infer_table_buy_in_from_stacks,
     needs_top_up,
     table_has_min_players,
+    top_up_status_line,
 )
 from src.state.hand_state import HandSnapshot
 from src.state.seat_state import SeatSnapshot
@@ -33,6 +35,38 @@ def _snap(*, stack: float | None, hero_folded: bool = True, hero_to_act: bool = 
         hero_folded=hero_folded,
         seats=seats,
     )
+
+
+def test_header_shows_max_buy_in_and_top_up_in_dollars():
+    assert format_dollars(50) == "$50"
+    assert format_dollars(22.5) == "$22.50"
+    assert (
+        top_up_status_line(
+            buy_in=50.0,
+            threshold=0.8,
+            min_players=4,
+        )
+        == "max buy-in $50 · top-up < $40 (80%) · leave ≤ 4"
+    )
+    assert (
+        top_up_status_line(
+            buy_in=25.0,
+            threshold=0.9,
+            min_players=4,
+        )
+        == "max buy-in $25 · top-up < $22.50 (90%) · leave ≤ 4"
+    )
+
+
+def test_learned_buy_in_log_uses_dollars_and_live_header(capsys):
+    runner = TopUpRunner(
+        TopUpConfig(buy_in_chips=25.0, threshold=0.8, min_players_at_table=4)
+    )
+    runner.remember_table_buy_in(50.0)
+    runner._log_learned_buy_in_once(None, quiet=False)
+    out = capsys.readouterr().out
+    assert "★ Table buy-in $50 — rebuy when stack < $40 (80% of max)" in out
+    assert "max buy-in $50 · top-up < $40 (80%) · leave ≤ 4" in out
 
 
 def test_buy_in_log_survives_brief_unseated_flicker():
@@ -145,19 +179,40 @@ def test_idle_unseated_does_not_reseat_by_default():
     assert runner.phase == "idle"
 
 
+def test_stacked_boot_reseats():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=25.0, threshold=0.8)
+    )
+    runner.remember_table_buy_in(25.0)
+    reader = MagicMock()
+    seated = _snap(stack=0.0)
+    with patch("src.actuation.top_up.leave_seat_visible", return_value=False):
+        runner.tick(reader, seated, dry_run=True)
+    assert runner._hero_was_seated is True
+
+    unseated = _snap(stack=None)
+    with patch("src.actuation.top_up.take_seat_visible", return_value=False), patch(
+        "src.actuation.top_up.leave_seat_visible", return_value=False
+    ):
+        blocked = runner.tick(reader, unseated, dry_run=True)
+    assert blocked is True
+    assert runner.phase == "pick_seat"
+    assert runner._reseat_after_bust is True
+
+
 def test_table_has_min_players_seated():
     snap = _snap(stack=100.0)
-    snap.occupied_seat_count = 3
-    assert not table_has_min_players(snap, 4, hero_seated=True)
     snap.occupied_seat_count = 4
+    assert not table_has_min_players(snap, 4, hero_seated=True)
+    snap.occupied_seat_count = 5
     assert table_has_min_players(snap, 4, hero_seated=True)
 
 
 def test_table_has_min_players_unseated():
     snap = _snap(stack=None)
-    snap.occupied_seat_count = 2
-    assert not table_has_min_players(snap, 4, hero_seated=False)
     snap.occupied_seat_count = 3
+    assert not table_has_min_players(snap, 4, hero_seated=False)
+    snap.occupied_seat_count = 4
     assert table_has_min_players(snap, 4, hero_seated=False)
 
 
@@ -241,7 +296,39 @@ def test_short_table_leaves_between_hands_not_mid_deal():
     assert runner._leave_for_short_table is True
 
 
-def test_short_table_leave_sets_rejoin_cooldown():
+def test_short_table_waits_for_hand_end_after_fold():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=100.0, min_players_at_table=4)
+    )
+    reader = MagicMock()
+    snap = HandSnapshot(
+        street="flop",
+        board_card_count=3,
+        pot=6.0,
+        hero_to_act=False,
+        action_labels=[],
+        check_call_mode=None,
+        hero_hole_cards=["7h", "2c"],
+        hero_folded=True,
+        board_cards=["Ah", "Kd", "9c"],
+        occupied_seat_count=3,
+        seats={
+            "3": SeatSnapshot(
+                anchor="3",
+                occupied=True,
+                stack=98.0,
+                is_hero=True,
+                folded=True,
+            ),
+        },
+    )
+    with patch("src.actuation.top_up.leave_seat_visible", return_value=True):
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is False
+    assert runner.phase == "idle"
+
+
+def test_short_table_leave_then_exits_game():
     runner = TopUpRunner(
         TopUpConfig(enabled=True, buy_in_chips=100.0, min_players_at_table=4)
     )
@@ -252,13 +339,23 @@ def test_short_table_leave_sets_rejoin_cooldown():
     reader = MagicMock()
     snap = _snap(stack=None)
     snap.occupied_seat_count = 3
-    before = time.monotonic()
     with patch("src.actuation.top_up.leave_seat_visible", return_value=False), patch(
         "src.actuation.top_up._hero_seated", return_value=False
     ):
         runner.tick(reader, snap, dry_run=True)
+    assert runner.phase == "wait_exit"
+    assert runner._manual_leave_no_reseat is True
+    with patch("src.actuation.top_up.take_seat_visible", return_value=True):
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is True
+    assert runner.phase == "wait_exit"
+    runner._exit_wait_until = time.monotonic() - 0.1
+    runner.tick(reader, snap, dry_run=True)
+    assert runner.phase == "exit_game"
+    with patch("src.actuation.top_up.exit_game_visible", return_value=False):
+        runner.tick(reader, snap, dry_run=True)
     assert runner.phase == "idle"
-    assert runner._cooldown_until >= before + SHORT_TABLE_REJOIN_COOLDOWN_S - 0.5
+    assert runner._manual_leave_no_reseat is True
 
 
 def test_short_table_cooldown_blocks_pick_seat():
@@ -282,13 +379,13 @@ def test_manual_leave_above_threshold_blocks_table_fill_reseat():
     runner.remember_table_buy_in(100.0)
     reader = MagicMock()
     seated = _snap(stack=95.0)
-    seated.occupied_seat_count = 4
+    seated.occupied_seat_count = 5
     with patch("src.actuation.top_up.leave_seat_visible", return_value=True):
         runner.tick(reader, seated, dry_run=True)
     assert runner._hero_was_seated is True
 
     unseated = _snap(stack=None)
-    unseated.occupied_seat_count = 4
+    unseated.occupied_seat_count = 5
     with patch("src.actuation.top_up.take_seat_visible", return_value=True), patch(
         "src.actuation.top_up.leave_seat_visible", return_value=False
     ):
@@ -296,6 +393,24 @@ def test_manual_leave_above_threshold_blocks_table_fill_reseat():
     assert blocked is False
     assert runner.phase == "idle"
     assert runner._manual_leave_no_reseat is True
+
+
+def test_low_stack_waits_until_hand_finishes():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=25.0, threshold=0.8)
+    )
+    runner.remember_table_buy_in(25.0)
+    reader = MagicMock()
+    snap = _snap(stack=19.44, hero_folded=False, hero_to_act=False)
+    snap.hero_hole_cards = ["Ks", "Kd"]
+    snap.street = "flop"
+    snap.board_card_count = 3
+    with patch("src.actuation.top_up.leave_seat_visible", return_value=True), patch(
+        "src.actuation.top_up.read_intended_stack_max_buy_in", return_value=None
+    ):
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is False
+    assert runner.phase == "idle"
 
 
 def test_low_stack_still_topups_after_seated():
@@ -352,6 +467,18 @@ def test_infer_buy_in_keeps_smaller_tables():
     assert infer_table_buy_in_from_stacks([24.0, 18.5], fallback=25.0) == 25.0
     assert infer_table_buy_in_from_stacks([48.0, 31.0], fallback=50.0) == 50.0
     assert infer_table_buy_in_from_stacks([70.0, 48.0], fallback=50.0) == 50.0
+
+
+def test_infer_buy_in_25_max_winner_near_50():
+    # Live 25-max table: several stacks at 25, one winner at 51.
+    assert (
+        infer_table_buy_in_from_stacks(
+            [51.0, 38.95, 24.75, 24.5, 24.25, 23.0, 22.75, 12.78],
+            fallback=25.0,
+        )
+        == 25.0
+    )
+    assert infer_table_buy_in_from_stacks([51.0, 24.5, 23.0], fallback=25.0) == 25.0
 
 
 def test_infer_buy_in_80_max_table():
@@ -427,3 +554,95 @@ def test_idle_unseated_reseats_when_config_enabled():
         blocked = runner.tick(reader, snap, dry_run=True)
     assert blocked is True
     assert runner.phase == "pick_seat"
+
+
+def test_im_back_clicked_when_intending_to_stay():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=50.0, min_players_at_table=4)
+    )
+    reader = MagicMock()
+    snap = _snap(stack=50.0)
+    snap.occupied_seat_count = 6
+    with patch("src.actuation.top_up.im_back_visible", return_value=True), patch(
+        "src.actuation.top_up.click_im_back"
+    ) as click_back, patch(
+        "src.actuation.top_up.leave_seat_visible", return_value=True
+    ), patch(
+        "src.actuation.top_up.take_seat_visible", return_value=False
+    ):
+        click_back.return_value.ok = True
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is True
+    click_back.assert_called_once()
+    assert runner.phase == "idle"
+
+
+def test_im_back_not_clicked_during_short_table_leave():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=50.0, min_players_at_table=4)
+    )
+    runner.phase = "leave"
+    runner._leave_for_short_table = True
+    runner.started_at = time.monotonic()
+    reader = MagicMock()
+    snap = _snap(stack=50.0)
+    snap.occupied_seat_count = 3
+    with patch("src.actuation.top_up.im_back_visible", return_value=True), patch(
+        "src.actuation.top_up.click_im_back"
+    ) as click_back, patch(
+        "src.actuation.top_up.leave_seat_visible", return_value=True
+    ), patch(
+        "src.actuation.top_up.click_leave_seat"
+    ) as click_leave:
+        click_leave.return_value.ok = True
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is True
+    click_back.assert_not_called()
+    click_leave.assert_called_once()
+
+
+def test_im_back_not_clicked_after_manual_leave():
+    runner = TopUpRunner(TopUpConfig(enabled=True, buy_in_chips=50.0))
+    runner._manual_leave_no_reseat = True
+    reader = MagicMock()
+    snap = _snap(stack=None)
+    with patch("src.actuation.top_up.im_back_visible", return_value=True), patch(
+        "src.actuation.top_up.click_im_back"
+    ) as click_back, patch(
+        "src.actuation.top_up.leave_seat_visible", return_value=False
+    ), patch(
+        "src.actuation.top_up.take_seat_visible", return_value=False
+    ):
+        blocked = runner.tick(reader, snap, dry_run=True)
+    click_back.assert_not_called()
+    assert blocked is False
+    assert runner.phase == "idle"
+
+
+def test_sitting_out_does_not_look_like_short_table():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=50.0, min_players_at_table=4)
+    )
+    reader = MagicMock()
+    snap = _snap(stack=None)
+    snap.seats["3"] = SeatSnapshot(
+        anchor="3",
+        occupied=False,
+        stack=None,
+        is_hero=True,
+        away=True,
+        name="Tester",
+    )
+    snap.occupied_seat_count = 4
+    with patch("src.actuation.top_up.im_back_visible", return_value=True), patch(
+        "src.actuation.top_up.click_im_back"
+    ) as click_back, patch(
+        "src.actuation.top_up.leave_seat_visible", return_value=True
+    ), patch(
+        "src.actuation.top_up.take_seat_visible", return_value=False
+    ):
+        click_back.return_value.ok = True
+        blocked = runner.tick(reader, snap, dry_run=True)
+    assert blocked is True
+    click_back.assert_called_once()
+    assert runner.phase == "idle"

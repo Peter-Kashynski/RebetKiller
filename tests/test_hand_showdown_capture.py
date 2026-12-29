@@ -3,14 +3,17 @@ from src.state.seat_state import SeatSnapshot
 from src.stats.win_screenshot import (
     ShowdownShotBuffer,
     _looks_like_next_hand_preflop,
+    big_win_screenshot_fallback_ready,
     big_win_screenshot_frame_ready,
     dashboard_showdown_capture_ready,
     hand_reached_showdown,
     observer_showdown_capture_ready,
+    opponent_hole_cards_visible,
     rebet_hand_settled,
     rebet_payout_frame_ready,
     river_showdown_both_hands_visible,
     showdown_frame_ready,
+    showdown_should_reveal_opponent_cards,
     table_at_showdown,
     table_showdown_frame_ready,
 )
@@ -197,6 +200,60 @@ def test_payout_with_facedown_river_not_big_win_frame():
     )
     assert rebet_payout_frame_ready(snap)
     assert not big_win_screenshot_frame_ready(snap)
+    assert not big_win_screenshot_fallback_ready(snap)
+
+
+def _showdown_seats(*, villain_cards=None, villain_folded=False):
+    return {
+        "7": SeatSnapshot(
+            anchor="7",
+            occupied=True,
+            hole_cards=["Qc", "Ac"],
+            is_hero=True,
+            name="hero",
+        ),
+        "8": SeatSnapshot(
+            anchor="8",
+            occupied=True,
+            folded=villain_folded,
+            hole_cards=list(villain_cards or []),
+            name="villain",
+        ),
+    }
+
+
+def test_payout_facedown_opponent_cards_not_preferred_big_win_frame():
+    snap = _snap(
+        showdown_payout_visible=True,
+        showdown_pot_award=55.82,
+        pot_displayed=13.0,
+        seats=_showdown_seats(),
+    )
+    assert showdown_should_reveal_opponent_cards(snap)
+    assert not opponent_hole_cards_visible(snap)
+    assert big_win_screenshot_fallback_ready(snap)
+    assert not big_win_screenshot_frame_ready(snap)
+
+
+def test_payout_with_opponent_cards_is_preferred_big_win_frame():
+    snap = _snap(
+        opponent_hole_cards=["8s", "8d"],
+        showdown_payout_visible=True,
+        showdown_pot_award=55.82,
+        seats=_showdown_seats(villain_cards=["8s", "8d"]),
+    )
+    assert opponent_hole_cards_visible(snap)
+    assert big_win_screenshot_frame_ready(snap)
+
+
+def test_fold_win_payout_without_opponent_cards_is_ready():
+    snap = _snap(
+        showdown_payout_visible=True,
+        showdown_pot_award=12.0,
+        seats=_showdown_seats(villain_folded=True),
+    )
+    assert not showdown_should_reveal_opponent_cards(snap)
+    assert big_win_screenshot_frame_ready(snap)
 
 
 def test_fresh_preflop_deal_not_big_win_frame():

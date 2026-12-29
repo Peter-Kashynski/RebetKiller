@@ -284,6 +284,76 @@ def test_limped_flop_check_through_still_marks_check_check():
     assert stable.premium_top_set_flop_line == "check_check"
 
 
+def test_preflop_fold_does_not_count_as_seeing_the_flop():
+    tracker = HandTracker()
+    preflop = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=3.75,
+        hero_to_act=False,
+        action_labels=[],
+        check_call_mode=None,
+        hero_hole_cards=["5h", "7h"],
+        hero_folded=False,
+        seats={
+            "8": SeatSnapshot(
+                anchor="8",
+                occupied=True,
+                is_hero=True,
+                stack=84.73,
+            )
+        },
+        occupied_seat_count=7,
+    )
+    tracker.update(preflop)
+    tracker.update(preflop)
+    folded = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=13.12,
+        hero_to_act=False,
+        action_labels=[],
+        check_call_mode=None,
+        hero_hole_cards=["5h", "7h"],
+        hero_folded=True,
+        seats={
+            "8": SeatSnapshot(
+                anchor="8",
+                occupied=True,
+                is_hero=True,
+                stack=82.73,
+            )
+        },
+        occupied_seat_count=7,
+    )
+    tracker.update(folded)
+    tracker.update(folded)
+    flop_after_fold = HandSnapshot(
+        street="flop",
+        board_card_count=3,
+        pot=13.12,
+        hero_to_act=False,
+        action_labels=[],
+        check_call_mode=None,
+        board_cards=["Js", "Qh", "Ks"],
+        hero_hole_cards=["5h", "7h"],
+        hero_folded=False,
+        seats={
+            "8": SeatSnapshot(
+                anchor="8",
+                occupied=True,
+                is_hero=True,
+                stack=82.73,
+            )
+        },
+        occupied_seat_count=7,
+    )
+    tracker.update(flop_after_fold)
+    tracker.update(flop_after_fold)
+    assert tracker.hero_folded_this_hand
+    assert not tracker.hero_saw_flop
+
+
 def test_table_leave_stack_drop_not_a_hand_loss():
     tracker = HandTracker()
     tracker._hand_open = True

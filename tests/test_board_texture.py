@@ -27,3 +27,22 @@ def test_set_card_completing_one_line_is_not_a_clean_out():
     assert (
         clean_set_mine_outs(hole_cards=["5c", "5d"], board_cards=flush_board) == 1
     )
+
+
+def test_flop_set_card_making_four_to_straight_is_dirty():
+    tjq_board = ["Td", "Js", "Qh"]
+    assert card_completes_board_one_line("9c", tjq_board)
+    assert clean_set_mine_outs(hole_cards=["9c", "9h"], board_cards=tjq_board) == 0
+
+    jqk_board = ["Jd", "Qs", "Kh"]
+    assert card_completes_board_one_line("9c", jqk_board)
+    assert clean_set_mine_outs(hole_cards=["9c", "9h"], board_cards=jqk_board) == 0
+
+    low_board = ["5s", "6d", "7c"]
+    assert card_completes_board_one_line("8h", low_board)
+    assert clean_set_mine_outs(hole_cards=["8h", "8c"], board_cards=low_board) == 0
+    assert clean_set_mine_outs(hole_cards=["2c", "2h"], board_cards=low_board) == 2
+
+    dry_board = ["Qd", "5s", "2h"]
+    assert not card_completes_board_one_line("9c", dry_board)
+    assert clean_set_mine_outs(hole_cards=["9c", "9h"], board_cards=dry_board) == 2

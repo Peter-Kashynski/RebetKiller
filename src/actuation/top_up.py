@@ -7,8 +7,13 @@ from dataclasses import dataclass, field
 
 from src.actuation.dom_clicker import (
     click_empty_seat,
+    click_exit_game,
+    click_im_back,
+    click_leave_game_confirm,
     click_leave_seat,
     click_take_seat,
+    exit_game_visible,
+    im_back_visible,
     leave_seat_visible,
     read_intended_stack_max_buy_in,
     set_intended_stack_to_max,
@@ -31,6 +36,10 @@ PICK_SEAT_POLL_S = 0.12
 POST_TOP_UP_COOLDOWN_S = 12.0
 # After leaving a short table, avoid immediate pick_seat (leave/rejoin loops).
 SHORT_TABLE_REJOIN_COOLDOWN_S = 30.0
+# After LEAVE SEAT on a short table, wait before Exit Game. Do not rejoin.
+SHORT_TABLE_EXIT_WAIT_S = 10.0
+# Don't spam I'm Back while the sit-out button is still on screen.
+IM_BACK_CLICK_GAP_S = 1.5
 # Ignore brief seated/unseated DOM flicker so the buy-in line is not reprinted.
 UNSEATED_BUYIN_CLEAR_S = 2.5
 # ReBet cash tables use these max buy-ins. Winners may sit a bit above the cap.
@@ -59,13 +68,17 @@ def infer_table_buy_in_from_stacks(
     ]
     if matched:
         best = max(matched)
-        if (
-            fallback > 0
-            and best > fallback + 0.05
-            and peak <= fallback * _CONFIG_WINNER_CAP + 0.05
-        ):
-            at_or_below = [m for m in matched if m <= fallback + 0.05]
-            return max(at_or_below) if at_or_below else fallback
+        if fallback > 0 and best > fallback + 0.05:
+            fallback_tol = max(1.5, fallback * 0.03)
+            fallback_seen = any(abs(v - fallback) <= fallback_tol for v in vals)
+            winner_cap = fallback * _CONFIG_WINNER_CAP
+            # 25-max winners often sit near 50. If players are still stacked at
+            # the configured max, that 50-chip stack is a winner, not a 50 table.
+            if fallback_seen:
+                winner_cap = max(winner_cap, fallback * 2.0 * _WINNER_OVER_MAX)
+            if peak <= winner_cap + 0.05:
+                at_or_below = [m for m in matched if m <= fallback + 0.05]
+                return max(at_or_below) if at_or_below else fallback
         return best
 
     holding: float | None = None
@@ -140,7 +153,7 @@ class TopUpConfig:
     test_mode: bool = False
     # If True, sitting out at idle triggers pick_seat (old behavior). Default False so manual LEAVE SEAT sticks.
     auto_reseat_when_unseated: bool = False
-    # Hero + (min-1) opponents minimum (4 = leave at 3-handed, sit when 4+ seated).
+    # Leave when seated count is min or fewer (4 = leave at 4-handed, stay at 5+).
     min_players_at_table: int = 0
 
 
@@ -154,6 +167,33 @@ def top_up_config_from_dom(dom: DomConfig) -> TopUpConfig:
     )
 
 
+def format_dollars(amount: float) -> str:
+    value = float(amount)
+    if abs(value - round(value)) < 0.005:
+        return f"${value:.0f}"
+    return f"${value:.2f}"
+
+
+def top_up_status_line(
+    *,
+    buy_in: float,
+    threshold: float,
+    min_players: int = 0,
+    enabled: bool = True,
+) -> str:
+    bits: list[str] = []
+    if enabled and buy_in > 0:
+        bits.append(
+            f"max buy-in {format_dollars(buy_in)} · "
+            f"top-up < {format_dollars(buy_in * threshold)} ({threshold:.0%})"
+        )
+    elif not enabled:
+        bits.append("no top-up")
+    if min_players > 0:
+        bits.append(f"leave ≤ {min_players}")
+    return " · ".join(bits)
+
+
 def _occupied_seat_count(snap: HandSnapshot) -> int:
     n = snap.occupied_seat_count
     if n > 0:
@@ -162,15 +202,19 @@ def _occupied_seat_count(snap: HandSnapshot) -> int:
 
 
 def table_has_min_players(
-    snap: HandSnapshot, min_players: int, *, hero_seated: bool
+    snap: HandSnapshot,
+    min_players: int,
+    *,
+    hero_seated: bool,
+    occupied_count: int | None = None,
 ) -> bool:
-    """min_players includes hero when seated; when out, need enough others to reach that total."""
+    """Stay only when more than min_players are seated, including hero."""
     if min_players <= 0:
         return True
-    n = _occupied_seat_count(snap)
+    n = _occupied_seat_count(snap) if occupied_count is None else occupied_count
     if hero_seated:
-        return n >= min_players
-    return n >= min_players - 1
+        return n > min_players
+    return n >= min_players
 
 
 def _hero_stack(
@@ -209,10 +253,15 @@ def _hero_effectively_seated(
     reader: RebetDomReader,
     prefer_anchor: str | None = None,
 ) -> bool:
-    """Snapshot + LEAVE SEAT button — avoids double seat clicks when DOM lags."""
+    """Snapshot + LEAVE SEAT / I'm Back — sitting out still counts as seated."""
     if _hero_seated(snap, prefer_anchor, anchor_fallback=True):
         return True
-    return leave_seat_visible(reader)
+    if leave_seat_visible(reader):
+        return True
+    hero = _confirmed_hero_seat(snap)
+    if hero is not None and hero.away:
+        return True
+    return im_back_visible(reader)
 
 
 def _hero_anchor(snap: HandSnapshot) -> str | None:
@@ -227,6 +276,30 @@ def _hero_in_active_hand(snap: HandSnapshot) -> bool:
     if snap.hero_folded:
         return False
     return len(snap.hero_hole_cards) >= 2
+
+
+def _table_hand_in_progress(snap: HandSnapshot) -> bool:
+    """True until the current hand is fully over, including after hero folds."""
+    if snap.hero_to_act:
+        return True
+    if snap.showdown_payout_visible:
+        return True
+    if snap.board_card_count > 0 or snap.board_cards:
+        return True
+    if snap.street in ("flop", "turn", "river"):
+        return True
+    if len(snap.hero_hole_cards) >= 2:
+        return True
+    if snap.acting_seat_anchor:
+        return True
+    for seat in snap.seats.values():
+        if not seat.occupied:
+            continue
+        if seat.acting:
+            return True
+        if seat.hole_cards and len(seat.hole_cards) >= 2:
+            return True
+    return False
 
 
 def stack_below_top_up_threshold(
@@ -274,6 +347,7 @@ class TopUpRunner:
     started_at: float = 0.0
     step_at: float = 0.0
     _clicked_leave: bool = field(default=False, repr=False)
+    _clicked_exit: bool = field(default=False, repr=False)
     _clicked_take: bool = field(default=False, repr=False)
     _set_stack_max: bool = field(default=False, repr=False)
     _active_buy_in: float | None = field(default=None, repr=False)
@@ -284,16 +358,21 @@ class TopUpRunner:
     _picked_seat: str | None = field(default=None, repr=False)
     _intended_buy_in: float | None = field(default=None, repr=False)
     _leave_for_short_table: bool = field(default=False, repr=False)
+    _exit_wait_until: float = field(default=0.0, repr=False)
     _short_table_join: bool = field(default=False, repr=False)
     _hero_was_seated: bool = field(default=False, repr=False)
     _last_seated_stack: float | None = field(default=None, repr=False)
     _manual_leave_no_reseat: bool = field(default=False, repr=False)
+    # Game kicked us after a short/zero stack — sit back down.
+    _reseat_after_bust: bool = field(default=False, repr=False)
     # Learned from Intended Stack dialog when sitting (50 / 25 / etc.); survives reset().
     _table_max_buy_in: float | None = field(default=None, repr=False)
     _logged_table_buy_in: bool = field(default=False, repr=False)
     _unseated_idle_at: float = field(default=0.0, repr=False)
     _logged_seat_pick: str | None = field(default=None, repr=False)
     _planned_seat: str | None = field(default=None, repr=False)
+    _im_back_clicked_at: float = field(default=0.0, repr=False)
+    _logged_im_back: bool = field(default=False, repr=False)
 
     def consume_completed(self) -> TopUpResult | None:
         result = self._pending_result
@@ -336,10 +415,19 @@ class TopUpRunner:
         buy = self._table_max_buy_in
         min_st = buy * self.cfg.threshold
         _log(
-            f"★ Table buy-in {buy:.0f} chips — rebuy when stack < {min_st:.0f} "
-            f"({self.cfg.threshold:.0%} of max)",
+            f"★ Table buy-in {format_dollars(buy)} — rebuy when stack < "
+            f"{format_dollars(min_st)} ({self.cfg.threshold:.0%} of max)",
             quiet=quiet,
         )
+        if abs(buy - self.cfg.buy_in_chips) > 0.05:
+            live = top_up_status_line(
+                buy_in=buy,
+                threshold=self.cfg.threshold,
+                min_players=self.cfg.min_players_at_table,
+                enabled=self.cfg.enabled,
+            )
+            if live:
+                _log("  " + live, quiet=quiet)
         self._logged_table_buy_in = True
 
     def _clear_learned_buy_in_if_unseated(
@@ -392,6 +480,7 @@ class TopUpRunner:
         self.phase = "idle"
         self.prefer_anchor = None
         self._clicked_leave = False
+        self._clicked_exit = False
         self._clicked_take = False
         self._set_stack_max = False
         self._active_buy_in = None
@@ -401,13 +490,83 @@ class TopUpRunner:
         self._picked_seat = None
         self._intended_buy_in = None
         self._leave_for_short_table = False
+        self._exit_wait_until = 0.0
         self._short_table_join = False
         self._logged_seat_pick = None
         self._planned_seat = None
+        self._im_back_clicked_at = 0.0
+        self._logged_im_back = False
 
     def _idle_blocked(self, now: float) -> bool:
         """After a reseat/top-up, skip low-stack leave until stack/pot settle."""
         return now < self._cooldown_until
+
+    def _hero_sitting_out(self, snap: HandSnapshot, reader: RebetDomReader) -> bool:
+        hero = _confirmed_hero_seat(snap)
+        if hero is not None and hero.away:
+            return True
+        return im_back_visible(reader)
+
+    def _occupied_with_sitting_out_hero(
+        self, snap: HandSnapshot, reader: RebetDomReader
+    ) -> int:
+        n = _occupied_seat_count(snap)
+        hero = _confirmed_hero_seat(snap)
+        if hero is not None and hero.occupied:
+            return n
+        if self._hero_sitting_out(snap, reader):
+            return n + 1
+        return n
+
+    def _intend_to_leave_table(
+        self, snap: HandSnapshot, reader: RebetDomReader
+    ) -> bool:
+        """True when a programmed leave is underway or the table is too short."""
+        if self.phase in ("leave", "wait_exit", "exit_game"):
+            return True
+        if self._leave_for_short_table or self._manual_leave_no_reseat:
+            return True
+        min_p = self.cfg.min_players_at_table
+        if min_p <= 0:
+            return False
+        sitting_out = self._hero_sitting_out(snap, reader)
+        hero_seated = (
+            _hero_effectively_seated(snap, reader, self.prefer_anchor) or sitting_out
+        )
+        if not hero_seated:
+            return False
+        n = self._occupied_with_sitting_out_hero(snap, reader)
+        return not table_has_min_players(
+            snap, min_p, hero_seated=True, occupied_count=n
+        )
+
+    def _maybe_click_im_back(
+        self,
+        reader: RebetDomReader,
+        snap: HandSnapshot,
+        *,
+        now: float,
+        quiet: bool,
+        dry_run: bool,
+    ) -> bool:
+        """Click I'm Back after a timeout, unless we intend to leave."""
+        if not im_back_visible(reader):
+            self._im_back_clicked_at = 0.0
+            self._logged_im_back = False
+            return False
+        if self._intend_to_leave_table(snap, reader):
+            return False
+        if now - self._im_back_clicked_at < IM_BACK_CLICK_GAP_S:
+            return True
+        res = click_im_back(reader, dry_run=dry_run)
+        self._im_back_clicked_at = now
+        if res.ok:
+            if not self._logged_im_back:
+                _log("★ Timed out — clicking I'm Back", quiet=quiet)
+                self._logged_im_back = True
+        else:
+            _log(f"★ I'm Back click failed ({res.reason})", quiet=quiet)
+        return True
 
     def _track_manual_leave_above_threshold(
         self,
@@ -418,6 +577,7 @@ class TopUpRunner:
         hero_seated = _hero_effectively_seated(snap, reader, self.prefer_anchor)
         if hero_seated:
             self._manual_leave_no_reseat = False
+            self._reseat_after_bust = False
             self._hero_was_seated = True
             stack = _hero_stack(snap)
             if stack is not None:
@@ -429,9 +589,12 @@ class TopUpRunner:
             and self._last_seated_stack is not None
         ):
             buy_in = self.table_buy_in(reader)
-            if not stack_below_top_up_threshold(
+            if stack_below_top_up_threshold(
                 self._last_seated_stack, self.cfg, buy_in_chips=buy_in
-            ):
+            ) or self._last_seated_stack <= 0.05:
+                # Stacked or short: the table removes the seat, so sit again.
+                self._reseat_after_bust = True
+            else:
                 self._manual_leave_no_reseat = True
         self._hero_was_seated = False
 
@@ -465,6 +628,12 @@ class TopUpRunner:
         dry_run: bool = False,
     ) -> bool:
         """Run top-up state machine. Returns True when poker actions should pause."""
+        log_quiet = quiet
+        tm = self.cfg.test_mode
+        now = time.monotonic()
+        if self._maybe_click_im_back(reader, snap, now=now, quiet=log_quiet, dry_run=dry_run):
+            return True
+
         min_policy = self.cfg.min_players_at_table > 0
         if not min_policy and (not self.cfg.enabled or self.cfg.buy_in_chips <= 0):
             return False
@@ -473,9 +642,6 @@ class TopUpRunner:
                 self.reset()
             return False
 
-        log_quiet = quiet
-        tm = self.cfg.test_mode
-        now = time.monotonic()
         if self.phase == "idle":
             self._track_manual_leave_above_threshold(snap, reader)
             self._clear_learned_buy_in_if_unseated(snap, reader, now=now)
@@ -487,16 +653,20 @@ class TopUpRunner:
                 return False
 
             min_p = self.cfg.min_players_at_table
+            sitting_out = self._hero_sitting_out(snap, reader)
+            occupied_n = self._occupied_with_sitting_out_hero(snap, reader)
             hero_seated = _hero_effectively_seated(
                 snap, reader, self.prefer_anchor
-            )
+            ) or sitting_out
             block_auto_reseat = self._manual_leave_no_reseat
 
             if (
                 min_p > 0
                 and not hero_seated
                 and not block_auto_reseat
-                and table_has_min_players(snap, min_p, hero_seated=False)
+                and table_has_min_players(
+                    snap, min_p, hero_seated=False, occupied_count=occupied_n
+                )
             ):
                 if take_seat_visible(reader):
                     self._sync_buy_in_from_dialog(reader)
@@ -519,24 +689,26 @@ class TopUpRunner:
             if (
                 min_p > 0
                 and hero_seated
-                and not table_has_min_players(snap, min_p, hero_seated=True)
+                and not table_has_min_players(
+                    snap, min_p, hero_seated=True, occupied_count=occupied_n
+                )
                 and not self.cfg.test_mode
             ):
-                if snap.hero_to_act or _hero_in_active_hand(snap):
+                if _table_hand_in_progress(snap):
                     return False
                 if leave_seat_visible(reader):
                     self._arm(snap, "leave", now)
                     self._leave_for_short_table = True
                     n = _occupied_seat_count(snap)
                     _log(
-                        f"★ Short table: {n} seated (need {min_p}) — leaving",
+                        f"★ Short table: {n} seated (leave at {min_p} or fewer) — leaving",
                         quiet=log_quiet,
                     )
                     return True
                 return True
 
             if (
-                self.cfg.auto_reseat_when_unseated
+                (self.cfg.auto_reseat_when_unseated or self._reseat_after_bust)
                 and not block_auto_reseat
                 and not _hero_effectively_seated(
                     snap, reader, self.prefer_anchor
@@ -551,11 +723,17 @@ class TopUpRunner:
                     )
                     return True
                 self._arm(snap, "pick_seat", now, reseat=True)
-                _step_log(
-                    "★ Top-up: unseated — rejoining table",
-                    log_quiet=log_quiet,
-                    test_mode=tm,
-                )
+                if self._reseat_after_bust:
+                    _log(
+                        "★ Stacked: seat removed — sitting down again",
+                        quiet=log_quiet,
+                    )
+                else:
+                    _step_log(
+                        "★ Top-up: unseated — rejoining table",
+                        log_quiet=log_quiet,
+                        test_mode=tm,
+                    )
                 return True
 
             if self.cfg.test_mode:
@@ -581,7 +759,7 @@ class TopUpRunner:
             self._log_learned_buy_in_once(reader, quiet=log_quiet)
             if not needs_top_up(snap, self.cfg, buy_in_chips=buy_in):
                 return False
-            if snap.hero_to_act:
+            if snap.hero_to_act or _hero_in_active_hand(snap):
                 return False
             if leave_seat_visible(reader):
                 self._arm(snap, "leave", now)
@@ -591,6 +769,19 @@ class TopUpRunner:
             if snap.hero_folded:
                 return True
             return False
+
+        if self.phase == "wait_exit":
+            if now < self._exit_wait_until:
+                return True
+            self.phase = "exit_game"
+            self.started_at = now
+            self.step_at = now
+            self._clicked_exit = False
+            _log(
+                "★ Short table: waited 10s — exiting table",
+                quiet=log_quiet,
+            )
+            return True
 
         if now - self.started_at > STEP_TIMEOUT_S:
             seated = _hero_seated(snap, self.prefer_anchor, anchor_fallback=True)
@@ -631,14 +822,17 @@ class TopUpRunner:
             ):
                 if self._leave_for_short_table:
                     self._leave_for_short_table = False
-                    cooldown = now + SHORT_TABLE_REJOIN_COOLDOWN_S
-                    self.reset()
-                    self._cooldown_until = cooldown
+                    self.phase = "wait_exit"
+                    self.started_at = now
+                    self.step_at = now
+                    self._exit_wait_until = now + SHORT_TABLE_EXIT_WAIT_S
+                    self._clicked_exit = False
+                    self._manual_leave_no_reseat = True
                     _log(
-                        f"★ Short table: left — pausing auto reseat for "
-                        f"{SHORT_TABLE_REJOIN_COOLDOWN_S:.0f}s",
+                        "★ Short table: left seat — waiting 10s before exit",
                         quiet=log_quiet,
                     )
+                    return True
                 else:
                     min_p = self.cfg.min_players_at_table
                     if min_p > 0 and not table_has_min_players(
@@ -649,6 +843,20 @@ class TopUpRunner:
                         self._reseat_flow = True
                         self.phase = "pick_seat"
                         self.step_at = now
+            return True
+
+        if self.phase == "exit_game":
+            if not self._clicked_exit:
+                res = click_exit_game(reader, dry_run=dry_run)
+                self._clicked_exit = True
+                self.step_at = now
+                if not res.ok:
+                    _log(f"★ Short table: exit failed ({res.reason})", quiet=log_quiet)
+            click_leave_game_confirm(reader, dry_run=dry_run)
+            if dry_run or not exit_game_visible(reader):
+                self.reset()
+                self._manual_leave_no_reseat = True
+                _log("★ Short table: exited table", quiet=log_quiet)
             return True
 
         if self.phase == "pick_seat":
@@ -663,7 +871,10 @@ class TopUpRunner:
                 return True
             min_p = self.cfg.min_players_at_table
             if min_p > 0 and not table_has_min_players(
-                snap, min_p, hero_seated=False
+                snap,
+                min_p,
+                hero_seated=False,
+                occupied_count=self._occupied_with_sitting_out_hero(snap, reader),
             ):
                 if not self._short_table_join or not _hero_seated(
                     snap, self.prefer_anchor, anchor_fallback=True

@@ -355,12 +355,183 @@ def leave_seat_visible(reader: RebetDomReader) -> bool:
         return False
 
 
+_EXIT_GAME_VISIBLE_JS = r"""
+(() => {
+  const btn = document.querySelector('[aria-label="Exit Game"], [title="Exit Game"]');
+  if (!btn) return false;
+  const rect = btn.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+})()
+"""
+
+
+_CLICK_EXIT_GAME_JS = r"""
+(() => {
+  const btn = document.querySelector('[aria-label="Exit Game"], [title="Exit Game"]');
+  if (!btn) return { ok: false, reason: "missing", label: "Exit Game" };
+  const rect = btn.getBoundingClientRect();
+  if (!rect.width || !rect.height) return { ok: false, reason: "not_visible", label: "Exit Game" };
+  btn.click();
+  return { ok: true, label: "Exit Game" };
+})()
+"""
+
+
+_CLICK_LEAVE_GAME_CONFIRM_JS = r"""
+(() => {
+  const want = new Set([
+    "LEAVE THE GAME",
+    "YES, LEAVE",
+    "YES LEAVE",
+    "LEAVE",
+    "CONFIRM",
+  ]);
+  for (const btn of document.querySelectorAll("button, [role='button']")) {
+    const aria = (btn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+    const text = (btn.textContent || "").replace(/\s+/g, " ").trim();
+    const label = (aria || text).toUpperCase();
+    if (!want.has(label)) continue;
+    if (label === "LEAVE SEAT") continue;
+    const rect = btn.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+    btn.click();
+    return { ok: true, label: aria || text };
+  }
+  return { ok: false, reason: "missing", label: "Leave the game" };
+})()
+"""
+
+
+def exit_game_visible(reader: RebetDomReader) -> bool:
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        return bool(session.evaluate(_EXIT_GAME_VISIBLE_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def click_exit_game(
+    reader: RebetDomReader,
+    *,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Click the Exit Game icon at the top-right of the table."""
+    if dry_run:
+        return DomClickResult(ok=True, label="Exit Game", reason="dry_run")
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        raw = session.evaluate(_CLICK_EXIT_GAME_JS)
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("label")) if raw.get("label") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    return DomClickResult(ok=False, reason="bad_cdp_response")
+
+
+def click_leave_game_confirm(
+    reader: RebetDomReader,
+    *,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Confirm 'Are you sure you want to leave the game?' when that dialog is up."""
+    if dry_run:
+        return DomClickResult(ok=True, label="Leave the game", reason="dry_run")
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        raw = session.evaluate(_CLICK_LEAVE_GAME_CONFIRM_JS)
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("label")) if raw.get("label") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    return DomClickResult(ok=False, reason="bad_cdp_response")
+
+
 def take_seat_visible(reader: RebetDomReader) -> bool:
     try:
         session = reader._ensure_session()  # noqa: SLF001
         return bool(session.evaluate(_TAKE_SEAT_VISIBLE_JS))
     except Exception:  # noqa: BLE001
         return False
+
+
+_IM_BACK_VISIBLE_JS = r"""
+(() => {
+  const isImBack = (btn) => {
+    const tcm = (btn.getAttribute("data-tcm-string") || "").toUpperCase();
+    if (tcm === "I_M_BACK") return true;
+    const text = (btn.textContent || "").replace(/\s+/g, " ").trim();
+    return /^i['’]?m back$/i.test(text);
+  };
+  for (const btn of document.querySelectorAll("button, [role='button']")) {
+    if (!isImBack(btn)) continue;
+    const rect = btn.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+    return true;
+  }
+  return false;
+})()
+"""
+
+
+_CLICK_IM_BACK_JS = r"""
+(() => {
+  const isImBack = (btn) => {
+    const tcm = (btn.getAttribute("data-tcm-string") || "").toUpperCase();
+    if (tcm === "I_M_BACK") return true;
+    const text = (btn.textContent || "").replace(/\s+/g, " ").trim();
+    return /^i['’]?m back$/i.test(text);
+  };
+  for (const btn of document.querySelectorAll("button, [role='button']")) {
+    if (!isImBack(btn)) continue;
+    const rect = btn.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+    btn.click();
+    return { ok: true, label: "I'm Back" };
+  }
+  return { ok: false, reason: "missing", label: "I'm Back" };
+})()
+"""
+
+
+def im_back_visible(reader: RebetDomReader) -> bool:
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        return session.evaluate(_IM_BACK_VISIBLE_JS) is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def click_im_back(
+    reader: RebetDomReader,
+    *,
+    dry_run: bool = False,
+) -> DomClickResult:
+    """Rejoin after a timeout sit-out. Button label is I'm Back."""
+    if dry_run:
+        return DomClickResult(ok=True, label="I'm Back", reason="dry_run")
+    try:
+        session = reader._ensure_session()  # noqa: SLF001
+        raw = session.evaluate(_CLICK_IM_BACK_JS)
+    except Exception as exc:  # noqa: BLE001
+        return DomClickResult(ok=False, reason=str(exc))
+    if isinstance(raw, dict):
+        return DomClickResult(
+            ok=bool(raw.get("ok")),
+            label=str(raw.get("label")) if raw.get("label") else None,
+            reason=str(raw.get("reason")) if raw.get("reason") else None,
+        )
+    return DomClickResult(ok=False, reason="bad_cdp_response")
 
 
 _INTENDED_STACK_MAX_BUY_IN_JS = r"""

@@ -196,6 +196,10 @@ def board_completed_straight(board_cards: list[str]) -> bool:
 
 
 def card_completes_board_one_line(card: str, board_cards: list[str]) -> bool:
-    """True when this card finishes a board flush or board straight."""
+    """True when this card finishes a board flush or straight, or turns the
+    board into a four-to-a-straight one-liner (e.g. our 9 on T-J-Q or J-Q-K,
+    or our 8 on 5-6-7), so our set is not a clean out."""
     new_board = list(board_cards) + [card]
-    return board_completed_flush(new_board) or board_completed_straight(new_board)
+    if board_completed_flush(new_board) or board_completed_straight(new_board):
+        return True
+    return not four_to_straight(board_cards) and four_to_straight(new_board)

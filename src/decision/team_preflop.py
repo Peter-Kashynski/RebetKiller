@@ -416,7 +416,11 @@ def _draw_blocked_override(
     if to_call <= 0.01:
         return None
     from src.decision import pairs_ak_strategy as pa
-    from src.strategy.pairs_ak_ranges import SPEC_DRAW_ODDS_STRICTNESS
+    from src.poker.hand_eval import one_card_draw_completes_other_two_card_straights
+    from src.strategy.pairs_ak_ranges import (
+        ONE_CARD_SHARED_STRAIGHT_ODDS_MULT,
+        SPEC_DRAW_ODDS_STRICTNESS,
+    )
 
     outs_set = _out_cards(hole, board)
     if not outs_set:
@@ -432,7 +436,12 @@ def _draw_blocked_override(
     if p <= 0.0:
         return Action(ActionKind.FOLD, f"team_draw_blocked_{outs}to{effective}")
     pool = pa._implied_win_pool(snapshot, to_call)
-    need = (to_call / p) * SPEC_DRAW_ODDS_STRICTNESS * team.blocked_draw_multiplier
+    strictness = SPEC_DRAW_ODDS_STRICTNESS
+    if one_card_draw_completes_other_two_card_straights(
+        hole_cards=hole, board_cards=board
+    ):
+        strictness *= ONE_CARD_SHARED_STRAIGHT_ODDS_MULT
+    need = (to_call / p) * strictness * team.blocked_draw_multiplier
     if pool + 0.05 >= need:
         return None
     return Action(ActionKind.FOLD, f"team_draw_blocked_{outs}to{effective}")

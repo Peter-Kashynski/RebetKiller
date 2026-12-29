@@ -21,6 +21,8 @@ SMALL_PAIR_CALL_MULTIPLIER = 12
 SUITED_CONNECTOR_CALL_MULTIPLIER = 20
 # Postflop draw calls need break-even implied pool × this (1.5 = tighter / fold more).
 SPEC_DRAW_ODDS_STRICTNESS = 1.5
+# One-card straight draw whose out also completes other two-card straights.
+ONE_CARD_SHARED_STRAIGHT_ODDS_MULT = 2.0
 
 SMALL_PAIRS: frozenset[str] = pairs_between("2", "J")
 PREMIUM_PAIRS: frozenset[str] = pairs_at_least("Q")
