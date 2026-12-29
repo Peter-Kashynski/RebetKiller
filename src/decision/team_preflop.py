@@ -183,6 +183,47 @@ def _partner_at_bb(partner: SeatSnapshot, bb: float) -> bool:
     return abs((partner.street_bet or 0.0) - bb) <= 0.03
 
 
+def _big_blind_anchor(snapshot: HandSnapshot, bb: float) -> str | None:
+    """Anchor holding the forced BB post. Limpers sit at the same size, so
+    resolve it from the button (or the unique SB post) instead of the amount."""
+    from src.poker.position_8max import TableLayout8, infer_button_from_blinds
+
+    btn = infer_button_from_blinds(snapshot)
+    if btn is not None:
+        layout = TableLayout8(button_anchor=btn)
+        for seat in snapshot.seats.values():
+            if not seat.occupied:
+                continue
+            if layout.position_for_anchor(_anchor_int(seat.anchor) or -1) == "BB":
+                return seat.anchor
+    if bb <= 0.01:
+        return None
+    sb = [
+        s
+        for s in snapshot.seats.values()
+        if s.occupied and abs((s.street_bet or 0.0) - bb / 2.0) <= 0.03
+    ]
+    if len(sb) != 1:
+        return None
+    seq = TableLayout8(button_anchor=1).seat_anchors_clockwise
+    si = _anchor_int(sb[0].anchor)
+    if si is None or si not in seq:
+        return None
+    for step in range(1, len(seq)):
+        nxt = str(seq[(seq.index(si) + step) % len(seq)])
+        seat = snapshot.seats.get(nxt)
+        if seat is not None and seat.occupied and not seat.folded:
+            return nxt
+    return None
+
+
+def _partner_is_big_blind(
+    snapshot: HandSnapshot, partner: SeatSnapshot, bb: float
+) -> bool:
+    """Partner's bb-sized bet is the forced post, not a voluntary limp."""
+    return _big_blind_anchor(snapshot, bb) == partner.anchor
+
+
 def _raise_to_bb(snapshot: HandSnapshot, bb: float, team: TeamConfig, reason: str) -> Action:
     stack = (_hero_seat(snapshot) or SeatSnapshot(anchor="0")).stack
     if stack is not None and stack > 0 and bb * team.open_to_bb >= stack:
@@ -227,6 +268,8 @@ def _acted_first(snapshot: HandSnapshot, partner: SeatSnapshot, bb: float) -> st
         return "hero"
     from src.poker.position_8max import hero_is_big_blind_preflop
 
+    if _partner_is_big_blind(snapshot, partner, bb):
+        return "hero"
     if hero_is_big_blind_preflop(snapshot, None):
         return "partner"
     if hb > 0.05 and abs(hb - bb / 2.0) <= 0.03:
@@ -494,7 +537,12 @@ def _role_for_hand(
             return "continue", "team_premium_4bet_call"
         return "fold", "team_premium_4bet_fold_ak"
     if raiser is None:
-        if _partner_at_bb(partner, bb) and not both_premium:
+        # The partner's own BB post is not a limp: nobody has voluntarily acted
+        # in front of the premium, so limp and re-raise instead of opening.
+        partner_limped = _partner_at_bb(partner, bb) and not _partner_is_big_blind(
+            snapshot, partner, bb
+        )
+        if partner_limped and not both_premium:
             return "aggressor", "team_aggressor_partner_limped"
         return "premium", ("team_premium" if premium_hand else "team_premium_stronger")
     if raiser == partner.anchor:

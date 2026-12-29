@@ -197,3 +197,31 @@ def test_partner_blocking_set_outs_folds():
         team=_cfg(), fallback=decide_pairs_ak_strategy, peer=["3s", "7d"],
     )
     assert act.reason == "team_set_odds_blocked_33"
+
+
+def test_premium_utg_limps_when_partner_holds_bb():
+    """Premium UTG vs partner on the BB: the post is not a limp, so trap."""
+    act = decide_team_preflop(
+        _snap(partner_anchor="3", partner_bet=2.0),
+        team=_cfg(), fallback=_stub, peer=["Ac", "Qd"],
+    )
+    assert act.kind == ActionKind.CALL
+    assert act.reason == "team_premium_limp_call"
+
+
+def test_premium_utg_three_bets_partner_bb_raise():
+    act = decide_team_preflop(
+        _snap(partner_anchor="3", hero_bet=2.0, partner_bet=8.0, pot=11.0, to_call=6.0),
+        team=_cfg(), fallback=_stub, peer=["Ac", "Qd"],
+    )
+    assert act.kind == ActionKind.RAISE
+    assert act.raise_pot_percent == 75
+
+
+def test_premium_raises_partner_limp_outside_blinds():
+    """Partner limps from a non-blind seat: hero still takes the aggressor role."""
+    act = decide_team_preflop(
+        _snap(partner_bet=2.0), team=_cfg(), fallback=_stub, peer=["Ac", "Qd"],
+    )
+    assert act.kind == ActionKind.RAISE
+    assert act.reason.endswith("_open_4bb")
