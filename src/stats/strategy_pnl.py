@@ -530,20 +530,22 @@ def _apply_hand_pnl_record(
     if _skip_day_restart_hand(rec, day_restart):
         return found_default
 
-    # Both team accounts log the shared table; the same hand has the same
-    # timestamp and pot in each log. Count it once.
-    seen_key = (rec.get("ts"), rec.get("hand_max_pot"))
-    if seen_key[0]:
-        if seen_key in report._seen_hands:
-            return found_default
-        report._seen_hands.add(seen_key)
-
     report.hand_pnl_rows += 1
     report._hand_pnl_seq += 1
     log_seq = report._hand_pnl_seq
-    raw = rec.get("strategy") or found_default or default_strategy or "unknown"
+    raw = (
+        rec.get("strategy")
+        or rec.get("_resolved_strategy")
+        or found_default
+        or default_strategy
+        or "unknown"
+    )
     strat = normalize_strategy_for_stats(str(raw))
-    profit_chips, profit_bb = _sanitize_logged_hand_pnl(rec)
+    if rec.get("_merged_accounts"):
+        profit_chips = float(rec.get("profit_chips") or 0.0)
+        profit_bb = float(rec.get("profit_bb") or 0.0)
+    else:
+        profit_chips, profit_bb = _sanitize_logged_hand_pnl(rec)
 
     row = _touch(report, strat)
     row.hands += 1
@@ -604,6 +606,95 @@ def _apply_hand_pnl_record(
     return found_default
 
 
+HAND_MERGE_WINDOW_S = 8.0
+
+
+def _hand_identity(rec: dict[str, Any]) -> tuple[str, float | None] | None:
+    """What two accounts both know about a hand: its number and its pot."""
+    number = rec.get("hand_number")
+    if number is None:
+        return None
+    pot = rec.get("hand_max_pot")
+    try:
+        pot_key = round(float(pot), 2) if pot is not None else None
+    except (TypeError, ValueError):
+        pot_key = None
+    return (str(number), pot_key)
+
+
+def _merge_hand_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fold one hand seen by several accounts into a single summed row."""
+    base = dict(rows[0])
+    keep: list[dict[str, Any]] = []
+    seen_sources: set[str] = set()
+    for rec in rows:
+        source = str(rec.get("_source") or "")
+        if source and source in seen_sources:
+            continue
+        if source:
+            seen_sources.add(source)
+        keep.append(rec)
+    if len(keep) == 1:
+        return base
+
+    chips = 0.0
+    bb_total = 0.0
+    for rec in keep:
+        part_chips, part_bb = _sanitize_logged_hand_pnl(rec)
+        chips += part_chips
+        bb_total += part_bb
+    base["profit_chips"] = chips
+    base["profit_bb"] = bb_total
+    base["_merged_accounts"] = len(keep)
+
+    stamps = [r["ts"] for r in keep if r.get("ts")]
+    if stamps:
+        base["ts"] = min(stamps)
+    pots = [float(r["hand_max_pot"]) for r in keep if r.get("hand_max_pot") is not None]
+    if pots:
+        base["hand_max_pot"] = max(pots)
+    invested = [
+        float(r["hero_invested_chips"])
+        for r in keep
+        if r.get("hero_invested_chips") is not None
+    ]
+    if invested:
+        base["hero_invested_chips"] = sum(invested)
+    base["hero_saw_flop"] = any(bool(r.get("hero_saw_flop")) for r in keep)
+    shots = [r["win_screenshot"] for r in keep if r.get("win_screenshot")]
+    if shots:
+        base["win_screenshot"] = shots[0]
+    if any(r.get("dashboard_screenshot") for r in keep):
+        base["dashboard_screenshot"] = True
+    return base
+
+
+def _fold_account_copies(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse the same hand logged by two accounts, tolerating clock skew."""
+    groups: list[list[dict[str, Any]]] = []
+    keys: list[tuple[str, float | None] | None] = []
+    for rec in rows:
+        key = _hand_identity(rec)
+        when = _parse_record_ts(rec)
+        target: int | None = None
+        if key is not None and when is not None:
+            for index, existing in enumerate(keys):
+                if existing != key:
+                    continue
+                other = _parse_record_ts(groups[index][0])
+                if other is None:
+                    continue
+                if abs((when - other).total_seconds()) <= HAND_MERGE_WINDOW_S:
+                    target = index
+                    break
+        if target is None:
+            groups.append([rec])
+            keys.append(key)
+            continue
+        groups[target].append(rec)
+    return [_merge_hand_rows(group) for group in groups]
+
+
 def aggregate_strategy_pnl_paths(
     paths: list[Path],
     *,
@@ -619,6 +710,7 @@ def aggregate_strategy_pnl_paths(
     restart_dir = _restart_dir_for_paths(paths)
     day_restart = load_day_restart(restart_dir) if restart_dir is not None else None
 
+    collected: list[dict[str, Any]] = []
     for path in paths:
         if not path.is_file():
             continue
@@ -627,6 +719,13 @@ def aggregate_strategy_pnl_paths(
         file_records = list(iter_jsonl(path))
         _attach_hand_history_from_hand_end(file_records)
         for rec in file_records:
+            if rec.get("event") == "hand_pnl":
+                raw = rec.get("strategy") or found_default or default_strategy
+                if raw:
+                    rec["_resolved_strategy"] = normalize_strategy_for_stats(str(raw))
+                rec["_source"] = str(rec.get("source") or path.name)
+                collected.append(rec)
+                continue
             found_default = _apply_hand_pnl_record(
                 report,
                 rec,
@@ -634,6 +733,23 @@ def aggregate_strategy_pnl_paths(
                 default_strategy=default_strategy,
                 day_restart=day_restart,
             )
+
+    # Account logs are read file by file, so the merged stream must be
+    # re-sorted before cumulative series and time axes are built.
+    collected.sort(
+        key=lambda r: (
+            _parse_record_ts(r) is None,
+            _parse_record_ts(r) or datetime.min.replace(tzinfo=timezone.utc),
+        )
+    )
+    for rec in _fold_account_copies(collected):
+        _apply_hand_pnl_record(
+            report,
+            rec,
+            found_default=None,
+            default_strategy=default_strategy,
+            day_restart=day_restart,
+        )
 
     report.source_paths = resolved
     report.source_path = " + ".join(resolved) if resolved else None

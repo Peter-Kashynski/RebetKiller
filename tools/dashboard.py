@@ -59,10 +59,11 @@ def chart(day: dict) -> str:
         return PAD_T + plot_h - (value - lo) / span * plot_h
 
     by_minute = {}
-    for stamp, value in zip(times, values):
-        m = minutes(stamp)
-        if m is not None:
-            by_minute[m] = value
+    pairs = [(minutes(stamp), value) for stamp, value in zip(times, values)]
+    for minute, value in sorted(
+        (pair for pair in pairs if pair[0] is not None), key=lambda pair: pair[0]
+    ):
+        by_minute[minute] = value
     points = []
     last = values[0]
     for minute in range(start, end + 3):
