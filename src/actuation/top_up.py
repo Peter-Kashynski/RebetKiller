@@ -19,6 +19,7 @@ from src.actuation.dom_clicker import (
     set_intended_stack_to_max,
     take_seat_visible,
 )
+from src.actuation.table_caps import TableCapStore, table_key_from_url
 from src.config import ROOT
 from src.dom.rebet_reader import DomConfig, RebetDomReader
 from src.state.hand_state import HandSnapshot
@@ -373,6 +374,8 @@ class TopUpRunner:
     _planned_seat: str | None = field(default=None, repr=False)
     _im_back_clicked_at: float = field(default=0.0, repr=False)
     _logged_im_back: bool = field(default=False, repr=False)
+    _cap_store: TableCapStore = field(default_factory=TableCapStore.default)
+    _cap_key: str | None = field(default=None, repr=False)
 
     def consume_completed(self) -> TopUpResult | None:
         result = self._pending_result
@@ -394,6 +397,26 @@ class TopUpRunner:
     def min_stack(self, reader: RebetDomReader | None = None) -> float:
         return self.table_buy_in(reader) * self.cfg.threshold
 
+    def _persist_cap(self) -> None:
+        """Write the dialog-sourced max for this table. Guesses never call this."""
+        if self._cap_key and self._table_max_buy_in and self._table_max_buy_in > 0:
+            self._cap_store.set(self._cap_key, self._table_max_buy_in)
+
+    def _apply_stored_table_cap(self, reader: RebetDomReader) -> None:
+        """Stored max for this table outranks the config; a new table clears it."""
+        key = table_key_from_url(reader.page_url())
+        if key != self._cap_key:
+            self._cap_key = key
+            self._table_max_buy_in = None
+            self._active_buy_in = None
+            self._logged_table_buy_in = False
+        if self._table_max_buy_in is not None:
+            return
+        stored = self._cap_store.get(key)
+        if stored is not None:
+            self._table_max_buy_in = stored
+            self._active_buy_in = stored
+
     def remember_table_buy_in(
         self, value: float | None, *, reader: RebetDomReader | None = None
     ) -> None:
@@ -406,6 +429,7 @@ class TopUpRunner:
         dom_max = read_intended_stack_max_buy_in(reader)
         if dom_max is not None:
             self.remember_table_buy_in(dom_max)
+            self._persist_cap()
 
     def _log_learned_buy_in_once(
         self, reader: RebetDomReader | None, *, quiet: bool
@@ -643,6 +667,7 @@ class TopUpRunner:
             return False
 
         if self.phase == "idle":
+            self._apply_stored_table_cap(reader)
             self._track_manual_leave_above_threshold(snap, reader)
             self._clear_learned_buy_in_if_unseated(snap, reader, now=now)
             if take_seat_visible(reader):
@@ -957,11 +982,13 @@ class TopUpRunner:
                                 val = float(res.label)
                                 self._intended_buy_in = val
                                 self.remember_table_buy_in(val)
+                                self._persist_cap()
                             except ValueError:
                                 pass
                         else:
                             self._intended_buy_in = float(fallback)
                             self.remember_table_buy_in(float(fallback))
+                            self._persist_cap()
                     else:
                         _log(
                             f"★ Top-up: set stack failed ({res.reason}) — trying take seat",

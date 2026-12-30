@@ -100,6 +100,17 @@ class RebetDomReader:
             self._reset_session()
             return None
 
+    def page_url(self) -> str | None:
+        """Live URL of the attached table tab (used as table identity)."""
+        if not cdp_available():
+            return None
+        try:
+            session = self._ensure_session()
+            url = session.evaluate("location.href")
+            return str(url) if url else None
+        except Exception:  # noqa: BLE001
+            return None
+
     def read(self) -> dict[str, Any] | None:
         if not cdp_available():
             self.last_error = "websocket-client not installed"

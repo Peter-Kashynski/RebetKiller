@@ -43,7 +43,9 @@ def _board_fully_dealt(snap: HandSnapshot) -> bool:
 
 
 def _betting_still_active(snap: HandSnapshot) -> bool:
-    """Facing a bet or raise — not the settled showdown frame."""
+    """Live action pending - a bet or raise to face, or the hero still to act — not the settled showdown frame."""
+    if snap.hero_to_act:
+        return True
     labels = {lbl.upper() for lbl in snap.action_labels}
     if labels & {"CALL", "BET", "RAISE"}:
         return True

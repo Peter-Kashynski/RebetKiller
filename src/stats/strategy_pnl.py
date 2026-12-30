@@ -69,6 +69,8 @@ class DayPnlSummary:
     losses: int = 0
     breakeven: int = 0
     cumulative_bb: list[float] = field(default_factory=list)
+    # Local time-of-day ("HH:MM") per hand, aligned with cumulative_bb.
+    times: list[str | None] = field(default_factory=list)
 
     @property
     def bb_per_100(self) -> float | None:
@@ -101,6 +103,7 @@ class PnlReport:
     hand_pnl_rows: int = 0
     chip_usd_per_chip: float = 1.0
     _hand_pnl_seq: int = 0
+    _seen_hands: set[tuple] = field(default_factory=set)
 
     def sorted_daily(self) -> list[DayPnlSummary]:
         """One row per month-day (report TZ) so clock-skew years do not duplicate chart columns."""
@@ -123,6 +126,7 @@ class PnlReport:
                     losses=row.losses,
                     breakeven=row.breakeven,
                     cumulative_bb=list(row.cumulative_bb),
+                    times=list(row.times),
                 )
                 continue
             cur = merged[bucket]
@@ -137,6 +141,7 @@ class PnlReport:
             cur.breakeven += row.breakeven
             base = cur.cumulative_bb[-1] if cur.cumulative_bb else 0.0
             cur.cumulative_bb.extend(base + x for x in row.cumulative_bb)
+            cur.times.extend(row.times)
         return sorted(merged.values(), key=lambda r: r.date)
 
     def daily_top_wins(self) -> dict[str, list[dict[str, Any]]]:
@@ -189,6 +194,9 @@ class PnlReport:
                     "losses": d.losses,
                     "breakeven": d.breakeven,
                     "cumulative_bb": [round(x, 4) for x in d.cumulative_bb],
+                    "times": d.times,
+                    "time_start": _day_time_window(d.times, d.date)[0],
+                    "time_end": _day_time_window(d.times, d.date)[1],
                 }
                 for d in self.sorted_daily()
             ],
@@ -306,6 +314,24 @@ def _attach_hand_history_from_hand_end(records: list[dict[str, Any]]) -> None:
         hist = ends.get(rec.get("hand_number"))
         if hist:
             rec["hand_history"] = hist
+
+
+def _day_time_window(
+    times: list[str | None], date_iso: str
+) -> tuple[str | None, str | None]:
+    """Axis span: first logged hour -> now (today) or last hand (past days)."""
+    stamps = [t for t in times if t]
+    if not stamps:
+        return None, None
+    start = stamps[0].split(":")[0].zfill(2) + ":00"
+    now = datetime.now(PNL_DAILY_TIMEZONE)
+    if date_iso == now.date().isoformat():
+        end = now.strftime("%H:%M")
+    else:
+        end = stamps[-1]
+    if end < start:
+        end = start
+    return start, end
 
 
 def _touch_day(report: PnlReport, day: str) -> DayPnlSummary:
@@ -504,6 +530,14 @@ def _apply_hand_pnl_record(
     if _skip_day_restart_hand(rec, day_restart):
         return found_default
 
+    # Both team accounts log the shared table; the same hand has the same
+    # timestamp and pot in each log. Count it once.
+    seen_key = (rec.get("ts"), rec.get("hand_max_pot"))
+    if seen_key[0]:
+        if seen_key in report._seen_hands:
+            return found_default
+        report._seen_hands.add(seen_key)
+
     report.hand_pnl_rows += 1
     report._hand_pnl_seq += 1
     log_seq = report._hand_pnl_seq
@@ -526,6 +560,12 @@ def _apply_hand_pnl_record(
     day.profit_bb += profit_bb
     day_prev = day.cumulative_bb[-1] if day.cumulative_bb else 0.0
     day.cumulative_bb.append(day_prev + profit_bb)
+    day_ts = _parse_record_ts(rec)
+    day.times.append(
+        day_ts.astimezone(PNL_DAILY_TIMEZONE).strftime("%H:%M")
+        if day_ts is not None
+        else None
+    )
     if rec.get("hero_saw_flop"):
         day.flop_hands += 1
     if abs(profit_bb) < 0.05:

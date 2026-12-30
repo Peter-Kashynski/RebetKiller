@@ -1,0 +1,37 @@
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+s = path.read_text(encoding="utf-8")
+
+old = """  const out: ClockPoint[] = [];
+  let last = values[0] ?? 0;
+  for (let minute = start; minute <= end; minute += 1) {
+    const hit = byMinute.get(minute);
+    if (hit !== undefined) last = hit;
+    const label =
+      minute % 60 === 0
+        ? `${String(Math.floor(minute / 60)).padStart(2, "0")}:00`
+        : "";
+    out.push({ label, value: last });
+  }
+"""
+new = """  const span = end - start;
+  const labelStep = span < 360 ? 30 : 60;
+  const out: ClockPoint[] = [];
+  let last = values[0] ?? 0;
+  for (let minute = start; minute <= end; minute += 1) {
+    const hit = byMinute.get(minute);
+    if (hit !== undefined) last = hit;
+    const label =
+      minute % labelStep === 0
+        ? `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(
+            minute % 60,
+          ).padStart(2, "0")}`
+        : "";
+    out.push({ label, value: last });
+  }
+"""
+assert s.count(old) == 1, f"anchor {s.count(old)}"
+path.write_text(s.replace(old, new), encoding="utf-8", newline="")
+print("patched")

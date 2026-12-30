@@ -43,7 +43,8 @@ def human_act_delay_s(
     if street == "preflop":
         if strategy is not None and strategy.startswith("team_"):
             if kind == ActionKind.FOLD:
-                return random.uniform(0.6, 1.4)
+                # Premium held by the partner: pause so the fold reads deliberate.
+                return 2.0
             return random.uniform(1.2, 2.6)
         if kind == ActionKind.FOLD:
             return random.uniform(0.0, 0.5)

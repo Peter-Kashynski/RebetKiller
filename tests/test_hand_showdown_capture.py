@@ -135,6 +135,38 @@ def test_turn_four_board_cards_not_showdown():
     assert not showdown_frame_ready(snap)
 
 
+def test_river_hero_check_option_not_capture_ready():
+    """Board complete, hero still holding check/fold - not the showdown frame."""
+    seats = {
+        "2": SeatSnapshot(
+            anchor="2", occupied=True, hole_cards=["Ac", "As"], is_hero=True
+        ),
+        "4": SeatSnapshot(anchor="4", occupied=True, hole_cards=["Kh", "Kc"]),
+    }
+    live = _snap(
+        opponent_hole_cards=["Kh", "Kc"],
+        seats=seats,
+        hero_to_act=True,
+        action_labels=["CHECK", "FOLD"],
+        check_call_mode="check",
+    )
+    assert river_showdown_both_hands_visible(live)
+    assert not dashboard_showdown_capture_ready(live)
+    assert not showdown_frame_ready(live)
+    assert not table_showdown_frame_ready(live)
+    assert not observer_showdown_capture_ready(live)
+
+    settled = _snap(
+        opponent_hole_cards=["Kh", "Kc"],
+        seats=seats,
+        hero_to_act=False,
+        action_labels=["CHECK", "FOLD"],
+        check_call_mode="check",
+    )
+    assert dashboard_showdown_capture_ready(settled)
+    assert showdown_frame_ready(settled)
+
+
 def test_river_facing_call_not_showdown_frame():
     snap = _snap(
         street="river",
