@@ -9,7 +9,7 @@ from pathlib import Path
 from src.config import ROOT
 
 _DIR = ROOT / "runs" / "team"
-MAX_AGE_S = 10.0
+MAX_AGE_S = 30.0
 
 
 def publish(account: str, cards: list[str]) -> None:

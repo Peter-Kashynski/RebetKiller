@@ -39,6 +39,11 @@ POST_TOP_UP_COOLDOWN_S = 12.0
 SHORT_TABLE_REJOIN_COOLDOWN_S = 30.0
 # After LEAVE SEAT on a short table, wait before Exit Game. Do not rejoin.
 SHORT_TABLE_EXIT_WAIT_S = 10.0
+# Play one more hand after the table goes short before leaving.
+SHORT_TABLE_ONE_MORE_HAND_MAX_S = 90.0
+# Exit Game is often missing for a beat after LEAVE SEAT: retry, do not assume success.
+EXIT_RETRY_GAP_S = 1.5
+EXIT_MAX_TRIES = 8
 # Don't spam I'm Back while the sit-out button is still on screen.
 IM_BACK_CLICK_GAP_S = 1.5
 # Ignore brief seated/unseated DOM flicker so the buy-in line is not reprinted.
@@ -364,6 +369,10 @@ class TopUpRunner:
     _hero_was_seated: bool = field(default=False, repr=False)
     _last_seated_stack: float | None = field(default=None, repr=False)
     _manual_leave_no_reseat: bool = field(default=False, repr=False)
+    _short_leave_pending: bool = field(default=False, repr=False)
+    _short_leave_saw_hand: bool = field(default=False, repr=False)
+    _short_leave_armed_at: float = field(default=0.0, repr=False)
+    _exit_tries: int = field(default=0, repr=False)
     # Game kicked us after a short/zero stack — sit back down.
     _reseat_after_bust: bool = field(default=False, repr=False)
     # Learned from Intended Stack dialog when sitting (50 / 25 / etc.); survives reset().
@@ -520,6 +529,10 @@ class TopUpRunner:
         self._planned_seat = None
         self._im_back_clicked_at = 0.0
         self._logged_im_back = False
+        self._short_leave_pending = False
+        self._short_leave_saw_hand = False
+        self._short_leave_armed_at = 0.0
+        self._exit_tries = 0
 
     def _idle_blocked(self, now: float) -> bool:
         """After a reseat/top-up, skip low-stack leave until stack/pot settle."""
@@ -684,6 +697,16 @@ class TopUpRunner:
                 snap, reader, self.prefer_anchor
             ) or sitting_out
             block_auto_reseat = self._manual_leave_no_reseat
+            if (
+                self._short_leave_pending
+                and min_p > 0
+                and hero_seated
+                and table_has_min_players(
+                    snap, min_p, hero_seated=True, occupied_count=occupied_n
+                )
+            ):
+                self._short_leave_pending = False
+                self._short_leave_saw_hand = False
 
             if (
                 min_p > 0
@@ -720,6 +743,24 @@ class TopUpRunner:
                 and not self.cfg.test_mode
             ):
                 if _table_hand_in_progress(snap):
+                    self._short_leave_saw_hand = True
+                    return False
+                if not self._short_leave_pending:
+                    self._short_leave_pending = True
+                    self._short_leave_saw_hand = False
+                    self._short_leave_armed_at = now
+                    n = _occupied_seat_count(snap)
+                    _log(
+                        f"★ Short table: {n} seated (leave at {min_p} or fewer) — "
+                        f"one more hand, then leaving",
+                        quiet=log_quiet,
+                    )
+                    return False
+                if (
+                    not self._short_leave_saw_hand
+                    and now - self._short_leave_armed_at
+                    < SHORT_TABLE_ONE_MORE_HAND_MAX_S
+                ):
                     return False
                 if leave_seat_visible(reader):
                     self._arm(snap, "leave", now)
@@ -802,6 +843,7 @@ class TopUpRunner:
             self.started_at = now
             self.step_at = now
             self._clicked_exit = False
+            self._exit_tries = 0
             _log(
                 "★ Short table: waited 10s — exiting table",
                 quiet=log_quiet,
@@ -871,17 +913,35 @@ class TopUpRunner:
             return True
 
         if self.phase == "exit_game":
-            if not self._clicked_exit:
-                res = click_exit_game(reader, dry_run=dry_run)
-                self._clicked_exit = True
-                self.step_at = now
-                if not res.ok:
-                    _log(f"★ Short table: exit failed ({res.reason})", quiet=log_quiet)
-            click_leave_game_confirm(reader, dry_run=dry_run)
-            if dry_run or not exit_game_visible(reader):
+            if dry_run:
                 self.reset()
                 self._manual_leave_no_reseat = True
-                _log("★ Short table: exited table", quiet=log_quiet)
+                _log("★ Short table: exited table (dry run)", quiet=log_quiet)
+                return True
+            if now - self.step_at >= EXIT_RETRY_GAP_S:
+                if self._exit_tries >= EXIT_MAX_TRIES:
+                    self.reset()
+                    self._manual_leave_no_reseat = True
+                    _log(
+                        f"★ Short table: exit gave up after {EXIT_MAX_TRIES} tries — "
+                        f"seat is left, staying off this table",
+                        quiet=log_quiet,
+                    )
+                    return True
+                res = click_exit_game(reader, dry_run=dry_run)
+                self.step_at = now
+                self._exit_tries += 1
+                if res.ok:
+                    click_leave_game_confirm(reader, dry_run=dry_run)
+                    self.reset()
+                    self._manual_leave_no_reseat = True
+                    _log("★ Short table: exited table", quiet=log_quiet)
+                else:
+                    _log(
+                        f"★ Short table: exit failed ({res.reason}) — retry "
+                        f"{self._exit_tries}/{EXIT_MAX_TRIES}",
+                        quiet=log_quiet,
+                    )
             return True
 
         if self.phase == "pick_seat":

@@ -990,6 +990,41 @@ def speculative_combo_draw_outs(
     return straight_total + flush_o
 
 
+def _flush_risk_suits(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> set[str]:
+    """Suits where a third card on board makes a flush we are not drawing to."""
+    on_board = Counter(c.strip()[-1].lower() for c in board_cards if len(c) >= 2)
+    in_hole = Counter(c.strip()[-1].lower() for c in hole_cards if len(c) >= 2)
+    return {suit for suit, n in on_board.items() if n >= 2 and in_hole.get(suit, 0) < 2}
+
+
+def speculative_clean_draw_outs(
+    *, hole_cards: list[str], board_cards: list[str]
+) -> int:
+    """Draw outs that do not put a third of a suit on board.
+
+    A straight out of a two-tone suit is a flush for anyone holding that suit,
+    so it is not a clean out. Flush outs stay: those are the suit we hold twice.
+    """
+    dirty = _flush_risk_suits(hole_cards=hole_cards, board_cards=board_cards)
+    total = flush_draw_outs(hole_cards=hole_cards, board_cards=board_cards)
+    # A straight out in our own flush suit is already counted in total.
+    flush_suit = hero_suited_suit(hole_cards) if total > 0 else None
+    for rank in straight_draw_out_ranks(hole_cards=hole_cards, board_cards=board_cards):
+        remaining = _straight_out_cards_remaining(rank, hole_cards, board_cards)
+        for suit in dirty:
+            if remaining <= 0:
+                break
+            remaining -= _suit_out_cards_remaining(rank, suit, hole_cards, board_cards)
+        if flush_suit is not None and remaining > 0:
+            remaining -= _suit_out_cards_remaining(
+                rank, flush_suit, hole_cards, board_cards
+            )
+        total += max(0, remaining)
+    return total
+
+
 _RANK_FACES = ("2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A")
 _SUITS = ("s", "h", "d", "c")
 

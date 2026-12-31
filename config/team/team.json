@@ -6,6 +6,7 @@
   "open_to_bb": 4.0,
   "squeeze_pct_pot": 50,
   "premium_reraise_pct_pot": 75,
+  "partner_3bet_pct_pot": 50,
   "seat_anchors_clockwise": [
     1,
     2,

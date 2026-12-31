@@ -18,9 +18,12 @@ PAYOUT_POLL_INTERVAL_S = 0.12
 # Fallback if we missed the buffer (hand_end is already late — do not add more wait).
 WIN_SCREENSHOT_DELAY_S = 0.0
 # Big-win gallery: let ReBet flip the river / winner UI before CDP capture.
-BIG_WIN_SCREENSHOT_SETTLE_S = 1.0
+BIG_WIN_SCREENSHOT_SETTLE_S = 1.6
 # Rank labels often appear before hole cards flip. Wait, then keep a fallback.
 BIG_WIN_OPPONENT_CARD_WAIT_S = 6.0
+# Hole cards reach the DOM before they flip on screen. A cards-only frame is
+# only worth taking once they have had this long to turn over.
+BIG_WIN_CARD_FLIP_SETTLE_S = 0.7
 BIG_WIN_BOARD_POLL_ATTEMPTS = 10
 BIG_WIN_BOARD_POLL_INTERVAL_S = 0.15
 BIG_WIN_CARD_POLL_ATTEMPTS = 40
@@ -235,6 +238,20 @@ def big_win_screenshot_frame_ready(snap: HandSnapshot) -> bool:
     return True
 
 
+def _cards_have_flipped(cards_seen_at: float | None) -> bool:
+    if cards_seen_at is None:
+        return False
+    return time.monotonic() - cards_seen_at >= BIG_WIN_CARD_FLIP_SETTLE_S
+
+
+def _wait_for_card_flip(cards_seen_at: float | None) -> None:
+    if cards_seen_at is None:
+        return
+    remaining = BIG_WIN_CARD_FLIP_SETTLE_S - (time.monotonic() - cards_seen_at)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
 def _buffer_frame_score(snap: HandSnapshot) -> int:
     cards = opponent_hole_cards_visible(snap)
     payout = rebet_payout_frame_ready(snap)
@@ -261,6 +278,7 @@ class ShowdownShotBuffer:
     showdown_test_frame: bool = False
     frame_score: int = 0
     ready_since: float | None = None
+    cards_since: float | None = None
 
     def clear(self) -> None:
         self.hand_number = None
@@ -268,6 +286,7 @@ class ShowdownShotBuffer:
         self.showdown_test_frame = False
         self.frame_score = 0
         self.ready_since = None
+        self.cards_since = None
 
     def pending_for_hand(
         self, hand_number: int | None, *, showdown_test_only: bool = False
@@ -339,6 +358,15 @@ def buffer_showdown_screenshot(
         and elapsed < BIG_WIN_SCREENSHOT_SETTLE_S + BIG_WIN_OPPONENT_CARD_WAIT_S
     ):
         return
+    if cards_visible and buf.cards_since is None:
+        buf.cards_since = time.monotonic()
+    # Payout overlay is settled; a cards-only frame is still mid-flip.
+    if (
+        not rebet_payout_frame_ready(snap)
+        and buf.cards_since is not None
+        and not _cards_have_flipped(buf.cards_since)
+    ):
+        return
     if score <= buf.frame_score:
         return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -373,6 +401,7 @@ def capture_big_win_screenshot(
     if BIG_WIN_SCREENSHOT_SETTLE_S > 0:
         time.sleep(BIG_WIN_SCREENSHOT_SETTLE_S)
     fallback_ready = False
+    cards_seen_at: float | None = None
     polls = BIG_WIN_BOARD_POLL_ATTEMPTS + BIG_WIN_CARD_POLL_ATTEMPTS
     for _ in range(polls):
         dom = reader.read()
@@ -380,20 +409,25 @@ def capture_big_win_screenshot(
             snap = snapshot_from_dom(dom)
             if _looks_like_next_hand_preflop(snap):
                 break
+            if opponent_hole_cards_visible(snap) and cards_seen_at is None:
+                cards_seen_at = time.monotonic()
             if big_win_screenshot_frame_ready(snap):
-                return capture_win_screenshot(
-                    reader,
-                    log_path=log_path,
-                    hand_number=hand_number,
-                    ts=ts,
-                    delay_s=0,
-                )
+                # The payout overlay is the settled frame; cards-only needs the flip.
+                if rebet_payout_frame_ready(snap) or _cards_have_flipped(cards_seen_at):
+                    return capture_win_screenshot(
+                        reader,
+                        log_path=log_path,
+                        hand_number=hand_number,
+                        ts=ts,
+                        delay_s=0,
+                    )
             if big_win_screenshot_fallback_ready(snap):
                 fallback_ready = True
         if BIG_WIN_BOARD_POLL_INTERVAL_S > 0:
             time.sleep(BIG_WIN_BOARD_POLL_INTERVAL_S)
     if not fallback_ready:
         return None
+    _wait_for_card_flip(cards_seen_at)
     dom = reader.read()
     if not dom:
         return None

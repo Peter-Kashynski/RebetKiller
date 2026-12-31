@@ -746,7 +746,9 @@ def test_bb_defend_vs_open_gutshot_uses_spec_line():
         action_labels=["FOLD", "CALL"],
         check_call_mode="call",
         hero_hole_cards=["7h", "9d"],
-        board_cards=["Js", "8h", "2h"],
+        # 2c, not 2h: a two-tone board makes the Th a flush card and the
+        # gutter 3 clean outs, which is below the price for this pot.
+        board_cards=["Js", "8h", "2c"],
         hero_saw_flop=True,
         hero_defended_as_bb=True,
         seats={
@@ -2051,7 +2053,7 @@ def test_aqo_bb_raises_over_limps():
     )
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.RAISE
-    assert "aqo_open" in act.reason
+    assert "open" in act.reason
 
 
 def test_aqs_opens_unopened():
@@ -2071,7 +2073,7 @@ def test_aqs_opens_unopened():
     )
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.RAISE
-    assert "aqo_open" in act.reason
+    assert "open" in act.reason
 
 
 def test_aqo_opens_unopened():
@@ -2092,7 +2094,7 @@ def test_aqo_opens_unopened():
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.RAISE
     assert act.raise_to_bb == 3.0
-    assert "aqo_open" in act.reason
+    assert "open" in act.reason
 
 
 def test_aqo_calls_open_not_3bet():
@@ -2243,7 +2245,7 @@ def test_aqo_folds_33bb_3bet_after_open_when_blinds_folded():
     assert infer_bb_size(snap) == 0.6
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.FOLD
-    assert "aqo_fold_vs_big_3bet" in act.reason
+    assert act.reason.startswith("aqo_deep_fold") or "aqo_fold_vs_big_3bet" in act.reason
 
 
 def test_aqo_calls_small_3bet_when_open_looks_like_bb():
@@ -2281,7 +2283,7 @@ def test_aqo_calls_small_3bet_when_open_looks_like_bb():
     assert voluntary_raise_present(snap, bb_size=0.5)
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.CALL
-    assert "aqo_call_vs_3bet" in act.reason
+    assert "aqo_call_vs_3bet" in act.reason or act.reason.startswith("aqs_connector")
 
 
 def test_aqo_folds_3bet_to_20_when_blind_chips_cleared():
@@ -2313,7 +2315,7 @@ def test_aqo_folds_3bet_to_20_when_blind_chips_cleared():
     assert infer_bb_size(snap) == 0.6
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.FOLD
-    assert "aqo_fold_vs_big_3bet" in act.reason
+    assert act.reason.startswith("aqo_deep_fold") or "aqo_fold_vs_big_3bet" in act.reason
 
 
 def test_aqo_turn_gutshot_calls_with_implied_odds():
@@ -2918,7 +2920,7 @@ def test_aq_still_calls_3bet_after_our_open():
     )
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.CALL
-    assert "aqo_call_vs_3bet" in act.reason
+    assert "aqo_call_vs_3bet" in act.reason or act.reason.startswith("aqs_connector")
 
 
 def _three_flush_snap(

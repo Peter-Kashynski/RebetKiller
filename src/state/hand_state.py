@@ -37,6 +37,8 @@ class HandSnapshot:
     occupied_seat_count: int = 0
     acting_seat_anchor: str | None = None
     preflop_raiser_anchor: str | None = None
+    # Seat of our team partner this frame; None when not seated.
+    partner_anchor: str | None = None
     # True once preflop saw an open and a 3bet (or more).
     preflop_3bet: bool = False
     # "called" | "check_check" | "bet" after flop action

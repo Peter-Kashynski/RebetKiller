@@ -30,15 +30,23 @@ def _prepare_digits(gray: np.ndarray) -> np.ndarray:
     return th
 
 
+_tesseract_ok: bool | None = None
+
+
 def tesseract_available() -> bool:
+    """Probe the binary once: get_tesseract_version spawns a subprocess."""
+    global _tesseract_ok
+    if _tesseract_ok is not None:
+        return _tesseract_ok
     configure_tesseract()
     try:
         import pytesseract
 
         pytesseract.get_tesseract_version()
-        return True
+        _tesseract_ok = True
     except Exception:
-        return False
+        _tesseract_ok = False
+    return _tesseract_ok
 
 
 def read_number_from_roi(bgr: np.ndarray) -> float | None:

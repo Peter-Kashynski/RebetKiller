@@ -17,16 +17,16 @@ from typing import Callable, Literal
 
 from src.config import ROOT
 from src.decision.action import Action, ActionKind
-from src.decision.chart_preflop import is_preflop_spot
+from src.decision.chart_preflop import is_preflop_spot, _load_table_layout
 from src.decision.pair_strategy import _can_check, _facing_bet
 from src.poker.hole_cards import hole_cards_key
-from src.poker.position_8max import infer_bb_size
+from src.poker.position_8max import infer_bb_size, hero_position_8max_with_fallback
 from src.state.hand_state import HandSnapshot
 from src.state.seat_state import SeatSnapshot
 
 Role = Literal["aggressor", "premium", "continue", "fold"]
 RANK_ORDER = {"AA": 5, "KK": 4, "QQ": 3, "AKs": 2, "AKo": 1}
-PREMIUM_KEYS = frozenset(RANK_ORDER)
+PREMIUM_KEYS = frozenset(RANK_ORDER)  # QQ leaves this tier past 100bb
 DEFAULT_CFG_PATH = ROOT / "config" / "team" / "team.json"
 
 Fallback = Callable[[HandSnapshot], Action] | None
@@ -42,6 +42,7 @@ class TeamConfig:
     fold_to_open_bb: float = 3.0
     squeeze_pct_pot: int = 50
     premium_reraise_pct_pot: int = 75
+    partner_3bet_pct_pot: int = 50
     aa_short_caller_bb: float = 100.0
     aa_short_caller_pct_pot: int = 50
     pair_implied_odds: float = 12.0
@@ -71,6 +72,7 @@ class TeamConfig:
             fold_to_open_bb=float(data.get("fold_to_open_bb", 3.0)),
             squeeze_pct_pot=int(data.get("squeeze_pct_pot", 50)),
             premium_reraise_pct_pot=int(data.get("premium_reraise_pct_pot", 75)),
+            partner_3bet_pct_pot=int(data.get("partner_3bet_pct_pot", 50)),
             aa_short_caller_bb=float(data.get("aa_short_caller_bb", 100.0)),
             aa_short_caller_pct_pot=int(data.get("aa_short_caller_pct_pot", 50)),
             pair_implied_odds=float(data.get("pair_implied_odds", 12.0)),
@@ -300,7 +302,9 @@ def _pair_blocked_override(
     if snapshot.street != "preflop" or peer is None:
         return None
     hero_key = hole_cards_key(snapshot.hero_hole_cards)
-    if not _is_pocket_pair(hero_key) or hero_key in PREMIUM_KEYS:
+    if not _is_pocket_pair(hero_key) or (
+        hero_key in PREMIUM_KEYS and not (hero_key == "QQ" and _qq_deep(snapshot))
+    ):
         return None
     peer_key = hole_cards_key(peer)
     if peer_key == hero_key:
@@ -500,6 +504,13 @@ def _raise_tiers(snapshot: HandSnapshot, bb: float) -> int:
     return len(preflop_raise_tiers(snapshot, bb_size=bb))
 
 
+def _qq_deep(snapshot: HandSnapshot) -> bool:
+    """Any live stack past 100bb, where QQ stops being premium."""
+    from src.decision.pairs_ak_strategy import qq_deep_stack
+
+    return qq_deep_stack(snapshot)
+
+
 def _role_for_hand(
     snapshot: HandSnapshot,
     partner: SeatSnapshot,
@@ -509,10 +520,16 @@ def _role_for_hand(
     peer: list[str] | None = None,
 ) -> tuple[Role | None, str]:
     """Role from hand strength (card mode) or from QQ+ (normal mode)."""
-    premium_hand = hole_cards_key(snapshot.hero_hole_cards) in PREMIUM_KEYS
+    hero_key_pre = hole_cards_key(snapshot.hero_hole_cards)
+    premium_hand = hero_key_pre in PREMIUM_KEYS and not (
+        hero_key_pre == "QQ" and _qq_deep(snapshot)
+    )
     if peer is None:
         return None, "team_wait_peer"
-    peer_premium = hole_cards_key(peer) in PREMIUM_KEYS
+    peer_key_pre = hole_cards_key(peer)
+    peer_premium = peer_key_pre in PREMIUM_KEYS and not (
+        peer_key_pre == "QQ" and _qq_deep(snapshot)
+    )
     both_premium = premium_hand and peer_premium
     if not (team.force_premium or premium_hand or peer_premium):
         return None, "team_no_premium"
@@ -533,6 +550,8 @@ def _role_for_hand(
         ):
             return "aggressor", "team_aggressor_both_premium"
     elif not premium_hand:
+        if raiser is not None and raiser != partner.anchor:
+            return "aggressor", "team_aggressor_vs_open"
         return "aggressor", "team_aggressor_partner_premium"
     if hero_premium and _hero_raised(snapshot, bb) and _raise_tiers(snapshot, bb) >= 3:
         if premium_hand and hole_cards_key(snapshot.hero_hole_cards) in (
@@ -551,7 +570,14 @@ def _role_for_hand(
         return "premium", ("team_premium" if premium_hand else "team_premium_stronger")
     if raiser == partner.anchor:
         return ("premium" if hero_premium else "aggressor"), "team_premium_3bet"
-    return None, "team_third_party_raise"
+    # A third party has the last raise.
+    if hero_premium:
+        if _raise_tiers(snapshot, bb) >= 2:
+            return "premium", "team_premium_4bet_vs_3bet"
+        if hole_cards_key(snapshot.hero_hole_cards) in ("AA", "KK"):
+            return "premium", "team_premium_3bet"
+        return "premium", "team_premium_flat_open"
+    return "aggressor", "team_aggressor_vs_open"
 
 
 def _postflop_qq_vs_ak(snapshot: HandSnapshot, peer: list[str]) -> Action | None:
@@ -612,6 +638,32 @@ def _max_other_bet(snapshot: HandSnapshot, partner: SeatSnapshot) -> float:
     return best
 
 
+def _partner_matched_open(snapshot: HandSnapshot, partner: SeatSnapshot) -> bool:
+    """The partner has already called the open, so it is behind us, not ahead."""
+    other = _max_other_bet(snapshot, partner)
+    if other <= 0.05:
+        return False
+    return (partner.street_bet or 0.0) >= other - 0.02
+
+
+def _top_other_anchor(
+    snapshot: HandSnapshot, partner: SeatSnapshot, bb: float
+) -> str | None:
+    """Anchor with the largest wager from a third party."""
+    best: str | None = None
+    best_bet = bb + 0.02
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded or seat.is_hero:
+            continue
+        if seat.anchor == partner.anchor:
+            continue
+        bet = seat.street_bet or 0.0
+        if bet > best_bet + 0.01:
+            best_bet = bet
+            best = seat.anchor
+    return best
+
+
 def _aggressor(
     snapshot: HandSnapshot,
     partner: SeatSnapshot,
@@ -631,6 +683,18 @@ def _aggressor(
         return Action(ActionKind.FOLD, f"{role_reason}_fold_to_3bet")
     if raiser is None:
         return _raise_to_bb(snapshot, bb, team, f"{role_reason}_open_4bb")
+    if role_reason == "team_aggressor_vs_open":
+        # Second to act with the premium already in: 3-bet. Premium still to
+        # act behind: fold and leave it to them.
+        if _partner_matched_open(snapshot, partner):
+            return _raise_pct(
+                snapshot, team.partner_3bet_pct_pot, f"{role_reason}_3bet"
+            )
+        if _max_other_bet(snapshot, partner) >= bb * team.fold_to_open_bb - 0.01:
+            return Action(ActionKind.FOLD, f"{role_reason}_fold_to_open")
+        return _raise_pct(
+            snapshot, team.squeeze_pct_pot, f"{role_reason}_squeeze"
+        )
     if _partner_at_bb(partner, bb):
         return Action(ActionKind.FOLD, f"{role_reason}_fold_to_raise")
     if _max_other_bet(snapshot, partner) >= bb * team.fold_to_open_bb - 0.01:
@@ -662,6 +726,14 @@ def _reraise_pct_vs_callers(
     return team.aa_short_caller_pct_pot
 
 
+def _blind_war_spot(snapshot: HandSnapshot, bb: float) -> bool:
+    """Hero in the blinds: the 3-bet over the partner is a steal, not value."""
+    if bb <= 0:
+        return False
+    layout = _load_table_layout(snapshot)
+    return hero_position_8max_with_fallback(snapshot, layout) in ("SB", "BB")
+
+
 def _premium(
     snapshot: HandSnapshot,
     partner: SeatSnapshot,
@@ -670,8 +742,20 @@ def _premium(
     fallback: Fallback,
     role_reason: str,
 ) -> Action:
+    if role_reason == "team_premium_flat_open":
+        if _facing_bet(snapshot):
+            return Action(ActionKind.CALL, f"{role_reason}_call")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, f"{role_reason}_check")
+        return Action(ActionKind.CALL, f"{role_reason}_call_heuristic")
     if raiser == partner.anchor:
         bb = infer_bb_size(snapshot) or 0.0
+        if _blind_war_spot(snapshot, bb):
+            return _raise_pct(
+                snapshot,
+                team.partner_3bet_pct_pot,
+                f"{role_reason}_3bet_{team.partner_3bet_pct_pot}",
+            )
         pct = _reraise_pct_vs_callers(snapshot, partner, bb, team)
         return _raise_pct(snapshot, pct, f"{role_reason}_3bet_{pct}")
     if raiser is None:
@@ -680,7 +764,9 @@ def _premium(
         if _facing_bet(snapshot):
             return Action(ActionKind.CALL, f"{role_reason}_limp_call")
         return Action(ActionKind.CALL, f"{role_reason}_limp_call_heuristic")
-    return _raise_pct(snapshot, team.premium_reraise_pct_pot, f"{role_reason}_3bet_75_over_raise")
+    bb = infer_bb_size(snapshot) or 0.0
+    pct = _reraise_pct_vs_callers(snapshot, partner, bb, team)
+    return _raise_pct(snapshot, pct, f"{role_reason}_3bet_{pct}")
 
 
 def decide_team_preflop(
@@ -702,7 +788,7 @@ def decide_team_preflop(
         post_partner = _partner_seat(snapshot, team)
         if post_partner is not None and not post_partner.folded:
             pool_snap = _without_partner_stack(snapshot, post_partner.anchor)
-            if peer is not None:
+            if peer is not None and not _qq_deep(pool_snap):
                 special = _postflop_qq_vs_ak(pool_snap, peer)
                 if special is not None:
                     return special
@@ -716,6 +802,12 @@ def decide_team_preflop(
     if not _hero_name_ok(snapshot, team):
         return _fallback(snapshot, fallback, "team_hero_name_mismatch")
 
+    from src.decision.pairs_ak_strategy import aq_preflop_override
+
+    aq = aq_preflop_override(snapshot)
+    if aq is not None:
+        return aq
+
     partner = _partner_seat(snapshot, team)
     if partner is None and peer is None:
         return _fallback(snapshot, fallback, "team_no_partner")
@@ -726,6 +818,8 @@ def decide_team_preflop(
 
     bb = infer_bb_size(snapshot)
     raiser = _last_raiser_anchor(snapshot, bb_size=bb, prefer=partner.anchor)
+    if raiser == partner.anchor and _partner_matched_open(snapshot, partner):
+        raiser = _top_other_anchor(snapshot, partner, bb) or raiser
     role, role_reason = _role_for_hand(snapshot, partner, raiser, bb, team, peer)
     if role is None:
         if role_reason == "team_wait_peer":

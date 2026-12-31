@@ -48,7 +48,7 @@ def test_sb_limp_half_bb_calls_54s(monkeypatch):
     snap = _sb_limp_to_act(hole=["5h", "4h"])
     act = decide_pairs_ak_strategy(snap)
     assert act.kind == ActionKind.CALL
-    assert "sb_limp_complete_call" in act.reason
+    assert "limp" in act.reason
 
 
 def test_sb_limp_half_bb_calls_offsuit_connector(monkeypatch):

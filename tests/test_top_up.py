@@ -265,12 +265,14 @@ def test_short_table_does_not_fold_bb_plays_hand():
     assert runner.phase == "idle"
 
 
-def test_short_table_leaves_between_hands_not_mid_deal():
+def test_short_table_plays_one_more_hand_before_leaving():
+    from dataclasses import replace
+
     runner = TopUpRunner(
         TopUpConfig(enabled=True, buy_in_chips=100.0, min_players_at_table=4)
     )
     reader = MagicMock()
-    snap = HandSnapshot(
+    idle = HandSnapshot(
         street="preflop",
         board_card_count=0,
         pot=0.0,
@@ -289,11 +291,49 @@ def test_short_table_leaves_between_hands_not_mid_deal():
             ),
         },
     )
+    dealt = replace(idle, hero_hole_cards=["Ah", "Kd"])
     with patch("src.actuation.top_up.leave_seat_visible", return_value=True):
-        blocked = runner.tick(reader, snap, dry_run=True)
-    assert blocked is True
+        # First sighting arms the grace window and keeps playing.
+        assert runner.tick(reader, idle, dry_run=True) is False
+        assert runner.phase == "idle"
+        # A hand is dealt: still play on.
+        assert runner.tick(reader, dealt, dry_run=True) is False
+        assert runner.phase == "idle"
+        # That hand is over: now leave.
+        assert runner.tick(reader, idle, dry_run=True) is True
     assert runner.phase == "leave"
-    assert runner._leave_for_short_table is True
+
+
+def test_short_table_exit_retries_a_missing_button():
+    runner = TopUpRunner(
+        TopUpConfig(enabled=True, buy_in_chips=100.0, min_players_at_table=4)
+    )
+    reader = MagicMock()
+    snap = HandSnapshot(
+        street="preflop",
+        board_card_count=0,
+        pot=0.0,
+        hero_to_act=False,
+        action_labels=[],
+        check_call_mode=None,
+        hero_hole_cards=[],
+        hero_folded=False,
+        occupied_seat_count=3,
+        seats={
+            "3": SeatSnapshot(anchor="3", occupied=True, stack=100.0, is_hero=True),
+        },
+    )
+    runner.phase = "exit_game"
+    runner.started_at = 100.0
+    runner.step_at = 98.0
+    failing = MagicMock(ok=False, reason="missing")
+    with patch("src.actuation.top_up.click_exit_game", return_value=failing), patch(
+        "src.actuation.top_up.time.monotonic", return_value=100.0
+    ):
+        assert runner.tick(reader, snap, dry_run=False) is True
+    # A missing button is a retry, not a completed exit.
+    assert runner.phase == "exit_game"
+    assert runner._exit_tries == 1
 
 
 def test_short_table_waits_for_hand_end_after_fold():

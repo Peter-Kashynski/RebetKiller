@@ -42,6 +42,7 @@ from src.poker.hand_eval import (
     hero_bottom_end_one_card_straight,
     river_boat_outs,
     speculative_combo_draw_outs,
+    speculative_clean_draw_outs,
     one_card_draw_completes_other_two_card_straights,
     has_set_on_board,
     clean_set_mine_outs,
@@ -78,6 +79,7 @@ from src.strategy.simple_preflop_ranges import SIMPLE_HUGE_OPEN_MIN_BB
 from src.poker.range_build import pairs_at_least
 from src.state.hand_state import HandSnapshot
 from src.state.seat_state import SeatSnapshot
+from src.team.partner import resolve_partner_anchor
 from src.strategy.pairs_ak_ranges import (
     AK_HANDS,
     AQO_HANDS,
@@ -118,8 +120,29 @@ def _sum_stacks_not_folded(snapshot: HandSnapshot) -> float:
 
 
 def _implied_win_pool(snapshot: HandSnapshot, to_call: float) -> float:
-    """Pot + our call + all non-folded opponents' stacks (not only current bettors)."""
-    return _pot(snapshot) + to_call + _sum_stacks_not_folded(snapshot)
+    """What we can still win: pot, call, and the stacks that can actually pay.
+
+    Postflop only the aggressor counts at full stack. Anyone yet to act can
+    fold and anyone who already called is unlikely to add more, so both are
+    halved. Preflop nobody folds for one bet, so every stack counts in full.
+    A team partner's stack is excluded either way: those chips come back to us.
+    """
+    pool = _pot(snapshot) + to_call
+    partner = snapshot.partner_anchor
+    live = [
+        seat
+        for anchor, seat in snapshot.seats.items()
+        if not seat.folded and not seat.is_hero and anchor != partner
+    ]
+    if not live:
+        return pool
+    if snapshot.street == "preflop":
+        return pool + sum(seat.stack or 0.0 for seat in live)
+    aggressor = max(live, key=lambda seat: seat.street_bet or 0.0)
+    for seat in live:
+        stack = seat.stack or 0.0
+        pool += stack if seat is aggressor else stack * 0.5
+    return pool
 
 
 def _preflop_implied_call_ok(snapshot: HandSnapshot, *, multiplier: int) -> bool:
@@ -142,6 +165,40 @@ def suited_connector_preflop_call_ok(snapshot: HandSnapshot) -> bool:
     )
 
 
+QQ_DEEP_STACK_BB = 100.0
+
+
+def _deepest_live_stack_bb(snapshot: HandSnapshot) -> float | None:
+    """Deepest live stack in big blinds, or None when the blind size is unknown."""
+    if snapshot.street == "preflop":
+        bb = _preflop_bb_size(snapshot)
+    else:
+        bb = infer_bb_size(snapshot)
+    if bb is None or bb <= 0.05:
+        return None
+    deepest = 0.0
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded or seat.stack is None:
+            continue
+        deepest = max(deepest, float(seat.stack))
+    if deepest <= 0.05:
+        return None
+    return deepest / bb
+
+
+def qq_deep_stack(snapshot: HandSnapshot) -> bool:
+    """Someone live is deeper than 100bb — QQ drops out of the premium tier."""
+    depth = _deepest_live_stack_bb(snapshot)
+    return depth is not None and depth > QQ_DEEP_STACK_BB + 0.05
+
+
+def qq_plays_as_small_pair(snapshot: HandSnapshot) -> bool:
+    """Hero holding QQ while the table is deeper than 100bb: set-mine with 22-JJ."""
+    if hole_cards_key(snapshot.hero_hole_cards) != "QQ":
+        return False
+    return qq_deep_stack(snapshot)
+
+
 def _spec_four_straight_board_without_top(
     hole: list[str], board: list[str]
 ) -> bool:
@@ -155,7 +212,10 @@ def speculative_spec_draw_call_ok(snapshot: HandSnapshot) -> bool:
     hole, board = snapshot.hero_hole_cards, snapshot.board_cards
     if _spec_four_straight_board_without_top(hole, board):
         return False
-    outs = speculative_combo_draw_outs(hole_cards=hole, board_cards=board)
+    if speculative_combo_draw_outs(hole_cards=hole, board_cards=board) <= 0:
+        return False
+    # Only flush-safe outs are priced; the rest complete a flush for someone.
+    outs = speculative_clean_draw_outs(hole_cards=hole, board_cards=board)
     if outs <= 0:
         return False
     n_board = len(board)
@@ -2280,6 +2340,9 @@ def _decide_sb_limped_cheap_complete(snapshot: HandSnapshot) -> Action | None:
     if not _sb_limped_half_bb_complete_spot(snapshot):
         return None
     key = hole_cards_key(snapshot.hero_hole_cards)
+    # Playable hands keep their own lines; QQ+/AK open rather than complete.
+    if key in PLAYABLE or key in PREMIUM_PAIRS or key in AK_HANDS:
+        return None
     if not sb_limped_complete_call_shape(key):
         return None
     if _facing_bet(snapshot):
@@ -2314,7 +2377,7 @@ def _decide_btn_limp_same_as_sb(snapshot: HandSnapshot) -> Action | None:
     if not _btn_unraised_limp_spot(snapshot):
         return None
     key = hole_cards_key(snapshot.hero_hole_cards)
-    if key in PLAYABLE:
+    if key in PLAYABLE or key in PREMIUM_PAIRS or key in AK_HANDS:
         return None
     if not sb_limped_complete_call_shape(key):
         return None
@@ -3248,7 +3311,124 @@ def _bet_after_checked_through(snapshot: HandSnapshot, action: Action) -> Action
     )
 
 
+AQ_DEEP_STACK_BB = 100.0
+
+
+def _any_deep_stack(snapshot: HandSnapshot) -> bool:
+    """Any live seat, hero included, deeper than AQ_DEEP_STACK_BB.
+
+    Folded deep stacks do not count: once they are gone the hand is back to a
+    100bb game. A table capped at 100bb never trips this at all.
+    """
+    bb = infer_bb_size(snapshot) or 1.0
+    if bb <= 0.01:
+        return False
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded:
+            continue
+        if seat.stack is None:
+            continue
+        if seat.stack / bb > AQ_DEEP_STACK_BB + 0.05:
+            return True
+    return False
+
+
+def _single_min_open(snapshot: HandSnapshot, bb: float) -> bool:
+    """Exactly one raise, and it is a min open (<= 2bb)."""
+    max_villain = 0.0
+    raise_tiers = 0
+    seen: set[float] = set()
+    for seat in snapshot.seats.values():
+        if not seat.occupied or seat.folded or seat.is_hero:
+            continue
+        bet = seat.street_bet or 0.0
+        max_villain = max(max_villain, bet)
+        if bet > bb + 0.03:
+            rounded = round(bet, 2)
+            if rounded not in seen:
+                seen.add(rounded)
+                raise_tiers += 1
+    if max_villain <= bb + 0.03:
+        return False
+    if raise_tiers >= 2:
+        return False
+    return max_villain <= bb * 2.0 + 0.08
+
+
+def _aq_seat_call_spot(snapshot: HandSnapshot) -> bool:
+    """SB/BTN facing limps or a lone min open - the seat's cheap-call spot.
+
+    AQ is not special here: these seats already flat the rest of the range, so
+    the deep fold and the connector gate both stand down.
+    """
+    if snapshot.street != "preflop":
+        return False
+    if (snapshot.to_call or 0.0) <= 0.01:
+        return False
+    layout = _load_table_layout(snapshot)
+    if hero_position_8max_with_fallback(snapshot, layout) not in ("SB", "BTN"):
+        return False
+    bb = infer_bb_size(snapshot) or 1.0
+    if bb <= 0.01:
+        return False
+    if not voluntary_raise_present(snapshot, bb_size=bb):
+        return count_limpers(snapshot, bb_size=bb) >= 1
+    return _single_min_open(snapshot, bb)
+
+
+def _aqo_bb_raise_over_limps(snapshot: HandSnapshot) -> bool:
+    """BB with limpers and no raise: isolate instead of a free check."""
+    layout = _load_table_layout(snapshot)
+    if not hero_is_big_blind_preflop(snapshot, layout):
+        return False
+    bb = infer_bb_size(snapshot) or 1.0
+    return count_limpers(snapshot, bb_size=bb) >= 1
+
+
+def aq_preflop_override(snapshot: HandSnapshot) -> Action | None:
+    """AQo open-folds deep; AQs takes the suited-connector call line."""
+    if snapshot.street != "preflop":
+        return None
+    key = hole_cards_key(snapshot.hero_hole_cards)
+    if key not in ("AQo", "AQs"):
+        return None
+    if _aq_seat_call_spot(snapshot) and _facing_bet(snapshot):
+        return Action(ActionKind.CALL, f"{key.lower()}_seat_limp_call")
+    if key == "AQo":
+        if not _any_deep_stack(snapshot):
+            return None
+        if not _facing_bet(snapshot) and _aqo_bb_raise_over_limps(snapshot):
+            return _open_raise(snapshot, "aqo_open_bb_isolate")
+        if _facing_bet(snapshot):
+            return Action(ActionKind.FOLD, "aqo_deep_fold")
+        if _can_check(snapshot):
+            return Action(ActionKind.CHECK, "aqo_deep_check")
+        return Action(ActionKind.FOLD, "aqo_deep_fold")
+    if key == "AQs":
+        if not _facing_bet(snapshot) and not _can_check(snapshot):
+            return _open_raise(snapshot, "aqs_open_no_check")
+        return _decide_passive_speculative_preflop(
+            snapshot,
+            call_ok=suited_connector_preflop_call_ok,
+            prefix="aqs_connector",
+        )
+    return None
+
+
+_last_partner_anchor: str | None = None
+
+
+def _stamp_partner_anchor(snapshot: HandSnapshot) -> None:
+    global _last_partner_anchor
+    anchor = resolve_partner_anchor(snapshot)
+    snapshot.partner_anchor = anchor
+    if anchor != _last_partner_anchor:
+        _last_partner_anchor = anchor
+        print(f"Partner seat: {anchor or 'not seated'}")
+
+
 def decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
+    _stamp_partner_anchor(snapshot)
     action = _bet_after_checked_through(
         snapshot, _decide_pairs_ak_strategy(snapshot)
     )
@@ -3261,6 +3441,10 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
 
     if len(snapshot.hero_hole_cards) < 2:
         return Action(ActionKind.NONE, "unknown_hole_cards")
+
+    aq = aq_preflop_override(snapshot)
+    if aq is not None:
+        return aq
 
     if snapshot.street != "preflop":
         three_flush = _decide_set_or_straight_three_flush(snapshot)
@@ -3305,6 +3489,8 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
         return Action(ActionKind.FOLD, "pairs_ak_fold_out")
 
     if snapshot.street == "preflop":
+        if qq_plays_as_small_pair(snapshot):
+            return _decide_small_pair_preflop(snapshot)
         sb_complete = _decide_sb_limped_cheap_complete(snapshot)
         if sb_complete is not None:
             return sb_complete
@@ -3327,6 +3513,8 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
     if bucket == HandBucket.SMALL_PAIR:
         return _decide_small_pair_postflop(snapshot)
     if bucket == HandBucket.PREMIUM_PAIR:
+        if qq_plays_as_small_pair(snapshot):
+            return _decide_small_pair_postflop(snapshot)
         return _decide_premium_postflop(snapshot)
     if bucket == HandBucket.AQO:
         return _decide_aqo_postflop(snapshot)

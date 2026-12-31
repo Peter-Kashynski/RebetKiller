@@ -89,6 +89,7 @@ class BigWinHand:
     hand_history: str | None
     win_screenshot: str | None
     log_seq: int
+    ts: str | None = None
     dashboard_test_capture: bool = False
 
 
@@ -157,6 +158,7 @@ class PnlReport:
             out[display_date] = [
                 {
                     "id": str(w.log_seq),
+                    "ts": w.ts,
                     "hand_number": w.hand_number,
                     "profit_bb": round(w.profit_bb, 2),
                     "profit_chips": round(w.profit_chips, 2),
@@ -599,6 +601,7 @@ def _apply_hand_pnl_record(
                     hand_history=str(hist) if hist else None,
                     win_screenshot=str(shot),
                     log_seq=log_seq,
+                    ts=rec.get("ts"),
                     dashboard_test_capture=test_capture,
                 )
             )
