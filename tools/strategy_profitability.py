@@ -18,6 +18,7 @@ from src.stats.profit_canvas import (
     write_dashboard_json,
 )
 from src.stats.strategy_pnl import (
+    account_breakdown,
     aggregate_strategy_pnl_paths,
     discover_watch_logs,
 )
@@ -110,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
         paths,
         default_strategy=args.default_strategy,
         chip_usd_per_chip=args.chip_usd,
+    )
+    report.accounts = account_breakdown(
+        ROOT / "runs", chip_usd_per_chip=args.chip_usd
     )
     if show_summary:
         _print_report(report)

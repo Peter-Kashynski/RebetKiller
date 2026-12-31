@@ -17,14 +17,14 @@ def _snap(*, hero_cards=("Ah", "Ad"), third_stack: float) -> HandSnapshot:
         "1": SeatSnapshot(anchor="1", occupied=True, stack=100.0, is_hero=True, name="bobbymack"),
         "2": SeatSnapshot(anchor="2", occupied=True, stack=10.0, street_bet=1.0, name="sb"),
         "3": SeatSnapshot(anchor="3", occupied=True, stack=third_stack, street_bet=8.0, name="caller"),
-        "5": SeatSnapshot(anchor="5", occupied=True, stack=100.0, street_bet=8.0, name="johnbowerisanit"),
+        "5": SeatSnapshot(anchor="5", occupied=True, stack=100.0, street_bet=24.0, name="johnbowerisanit"),
         "7": SeatSnapshot(anchor="7", occupied=True, stack=10.0, street_bet=2.0, name="bb"),
     }
     return HandSnapshot(
         street="preflop",
         board_card_count=0,
         pot=20.0,
-        to_call=8.0,
+        to_call=24.0,
         hero_to_act=True,
         action_labels=["FOLD", "CALL", "RAISE"],
         check_call_mode="call",
@@ -37,7 +37,7 @@ def _snap(*, hero_cards=("Ah", "Ad"), third_stack: float) -> HandSnapshot:
 def test_aa_shallow_caller_reraises_half():
     act = decide_team_preflop(_snap(third_stack=50.0), team=_cfg(), fallback=_stub, peer=["7c", "2d"])
     assert act.raise_pot_percent == 50
-    assert act.reason == "team_premium_3bet_3bet_50"
+    assert act.reason == "team_premium_3bet_4bet_50"
 
 
 def test_aa_deep_caller_keeps_three_quarter():

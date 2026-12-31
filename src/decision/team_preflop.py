@@ -574,8 +574,6 @@ def _role_for_hand(
     if hero_premium:
         if _raise_tiers(snapshot, bb) >= 2:
             return "premium", "team_premium_4bet_vs_3bet"
-        if hole_cards_key(snapshot.hero_hole_cards) in ("AA", "KK"):
-            return "premium", "team_premium_3bet"
         return "premium", "team_premium_flat_open"
     return "aggressor", "team_aggressor_vs_open"
 
@@ -639,11 +637,20 @@ def _max_other_bet(snapshot: HandSnapshot, partner: SeatSnapshot) -> float:
 
 
 def _partner_matched_open(snapshot: HandSnapshot, partner: SeatSnapshot) -> bool:
-    """The partner has already called the open, so it is behind us, not ahead."""
+    """The partner has already called the open, so it is behind us, not ahead.
+
+    When the tracker names the preflop raiser, that decides it: a raiser who is
+    not the partner means the partner called. Otherwise the wager size decides,
+    and a tie reads as a call.
+    """
     other = _max_other_bet(snapshot, partner)
     if other <= 0.05:
         return False
+    pfr = snapshot.preflop_raiser_anchor
+    if pfr is not None:
+        return pfr != partner.anchor
     return (partner.street_bet or 0.0) >= other - 0.02
+
 
 
 def _top_other_anchor(
@@ -750,13 +757,16 @@ def _premium(
         return Action(ActionKind.CALL, f"{role_reason}_call_heuristic")
     if raiser == partner.anchor:
         bb = infer_bb_size(snapshot) or 0.0
+        pct = _reraise_pct_vs_callers(snapshot, partner, bb, team)
+        if _raise_tiers(snapshot, bb) >= 2:
+            # Partner 3-bet the stranger's open: 4-bet, do not call.
+            return _raise_pct(snapshot, pct, f"{role_reason}_4bet_{pct}")
         if _blind_war_spot(snapshot, bb):
             return _raise_pct(
                 snapshot,
                 team.partner_3bet_pct_pot,
                 f"{role_reason}_3bet_{team.partner_3bet_pct_pot}",
             )
-        pct = _reraise_pct_vs_callers(snapshot, partner, bb, team)
         return _raise_pct(snapshot, pct, f"{role_reason}_3bet_{pct}")
     if raiser is None:
         if _can_check(snapshot):
@@ -818,7 +828,11 @@ def decide_team_preflop(
 
     bb = infer_bb_size(snapshot)
     raiser = _last_raiser_anchor(snapshot, bb_size=bb, prefer=partner.anchor)
-    if raiser == partner.anchor and _partner_matched_open(snapshot, partner):
+    if (
+        raiser == partner.anchor
+        and _partner_matched_open(snapshot, partner)
+        and (partner.street_bet or 0.0) <= _max_other_bet(snapshot, partner) + 0.02
+    ):
         raiser = _top_other_anchor(snapshot, partner, bb) or raiser
     role, role_reason = _role_for_hand(snapshot, partner, raiser, bb, team, peer)
     if role is None:

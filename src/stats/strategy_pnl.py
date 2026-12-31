@@ -28,7 +28,7 @@ def _pnl_daily_timezone():
 
 PNL_DAILY_TIMEZONE = _pnl_daily_timezone()
 # Profitability canvas: hero won the pot and profit above this (bb) → screenshot.
-DAILY_BIG_HAND_MIN_BB = 20.0
+DAILY_BIG_HAND_MIN_BB = 40.0
 # Chrome / Brave / Private tables: 100 chip buy-in, ~80 chip top-up rebuy.
 TABLE_BUY_IN_CHIPS = 100.0
 TABLE_REBUY_CHIPS = 80.0
@@ -105,6 +105,7 @@ class PnlReport:
     chip_usd_per_chip: float = 1.0
     _hand_pnl_seq: int = 0
     _seen_hands: set[tuple] = field(default_factory=set)
+    accounts: dict[str, Any] = field(default_factory=dict)
 
     def sorted_daily(self) -> list[DayPnlSummary]:
         """One row per month-day (report TZ) so clock-skew years do not duplicate chart columns."""
@@ -203,6 +204,7 @@ class PnlReport:
                 for d in self.sorted_daily()
             ],
             "daily_top_wins": self.daily_top_wins(),
+            "accounts": self.accounts,
             "strategies": {
                 k: {
                     "hands": v.hands,
@@ -675,15 +677,13 @@ def _merge_hand_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def _fold_account_copies(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse the same hand logged by two accounts, tolerating clock skew."""
     groups: list[list[dict[str, Any]]] = []
-    keys: list[tuple[str, float | None] | None] = []
+    by_key: dict[tuple[str, float | None], list[int]] = {}
     for rec in rows:
         key = _hand_identity(rec)
         when = _parse_record_ts(rec)
         target: int | None = None
         if key is not None and when is not None:
-            for index, existing in enumerate(keys):
-                if existing != key:
-                    continue
+            for index in by_key.get(key, ()):
                 other = _parse_record_ts(groups[index][0])
                 if other is None:
                     continue
@@ -692,10 +692,12 @@ def _fold_account_copies(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     break
         if target is None:
             groups.append([rec])
-            keys.append(key)
+            if key is not None:
+                by_key.setdefault(key, []).append(len(groups) - 1)
             continue
         groups[target].append(rec)
     return [_merge_hand_rows(group) for group in groups]
+
 
 
 def aggregate_strategy_pnl_paths(
@@ -772,3 +774,87 @@ def aggregate_strategy_pnl(
         default_strategy=default_strategy,
         chip_usd_per_chip=chip_usd_per_chip,
     )
+
+# Log stem -> display name (the on-disk name predates the account rename).
+ACCOUNT_DISPLAY_NAMES = {"robjungle": "robjungle2"}
+
+ACCOUNT_RESTART_NAME = "account_chart_restart.json"
+
+
+def account_restart_cut(runs_dir: Path) -> datetime:
+    """When the per-account charts were zeroed. Created once, then reused."""
+    path = runs_dir / ACCOUNT_RESTART_NAME
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            cut = datetime.fromisoformat(str(data["since"]).replace("Z", "+00:00"))
+            if cut.tzinfo is None:
+                cut = cut.replace(tzinfo=timezone.utc)
+            return cut.astimezone(PNL_DAILY_TIMEZONE)
+        except (OSError, KeyError, ValueError):
+            pass
+    cut = datetime.now(PNL_DAILY_TIMEZONE)
+    path.write_text(json.dumps({"since": cut.isoformat()}, indent=2) + "\n", encoding="utf-8")
+    return cut
+
+
+
+def _account_name(path: Path) -> str | None:
+    stem = path.stem
+    if not stem.startswith("team_"):
+        return None
+    return ACCOUNT_DISPLAY_NAMES.get(stem[5:], stem[5:])
+
+
+def account_breakdown(
+    runs_dir: Path, *, chip_usd_per_chip: float = 1.0
+) -> dict[str, Any]:
+    """Per-account daily series, one entry per team_<account> log."""
+    out: dict[str, Any] = {}
+    for path in sorted(runs_dir.glob("team_*.jsonl")):
+        name = _account_name(path)
+        if not name or not path.is_file():
+            continue
+        report = aggregate_strategy_pnl_paths(
+            [path], chip_usd_per_chip=chip_usd_per_chip
+        )
+        cut = account_restart_cut(runs_dir)
+        cut_day = cut.date().isoformat()
+        cut_clock = cut.strftime("%H:%M")
+        days: list[dict[str, Any]] = []
+        total = 0.0
+        for day in report.sorted_daily():
+            if day.date < cut_day:
+                continue
+            values = list(day.cumulative_bb)
+            times = list(day.times)
+            if day.date == cut_day:
+                skip = next(
+                    (i for i, t in enumerate(times) if t and t >= cut_clock),
+                    len(times),
+                )
+                base = values[skip - 1] if skip else 0.0
+                values = [v - base for v in values[skip:]]
+                times = times[skip:]
+            if not values:
+                continue
+            net = values[-1]
+            total += net
+            start, end = _day_time_window(times, day.date)
+            days.append(
+                {
+                    "date": day.date,
+                    "hands": len(values),
+                    "profit_bb": round(net, 2),
+                    "cumulative_bb": [round(x, 4) for x in values],
+                    "times": times,
+                    "time_start": start,
+                    "time_end": end,
+                }
+            )
+        out[name] = {
+            "hands": report.hand_pnl_rows,
+            "total_bb": round(total, 2),
+            "days": days,
+        }
+    return dict(sorted(out.items()))

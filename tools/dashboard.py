@@ -117,15 +117,32 @@ def chart(day: dict) -> str:
     if points:
         parts.append(f'<polyline points="{" ".join(points)}" class="line"/>')
 
-    label_every = max(1, len(items) // max(1, plot_w // 70))
+    # A label is only worth drawing if it has room. Resume times and the very
+    # first hand outrank ordinary hands, which are dropped when they would crowd.
+    min_label_gap = 60.0
+    candidates: list[tuple[int, int, float]] = []
     previous_minute: int | None = None
     for index, ((minute, _), unit) in enumerate(zip(items, xs)):
         gap = 10_000 if previous_minute is None else minute - previous_minute
         previous_minute = minute
-        if index and gap <= IDLE_COST and index % label_every:
-            continue
+        priority = 0 if (index == 0 or gap > IDLE_COST) else 1
+        candidates.append((priority, index, x_for(unit)))
+
+    placed: list[float] = []
+    chosen: set[int] = set()
+    for priority in (0, 1):
+        for rank, index, x in candidates:
+            if rank != priority or index in chosen:
+                continue
+            if any(abs(x - other) < min_label_gap for other in placed):
+                continue
+            placed.append(x)
+            chosen.add(index)
+
+    for index in sorted(chosen):
+        minute = items[index][0]
         parts.append(
-            f'<text x="{x_for(unit):.1f}" y="{H - 8}" text-anchor="middle" class="lbl">'
+            f'<text x="{x_for(xs[index]):.1f}" y="{H - 8}" text-anchor="middle" class="lbl">'
             f"{minute // 60:02d}:{minute % 60:02d}</text>"
         )
     parts.append("</svg>")
@@ -265,6 +282,36 @@ def day_block(day: dict, wins: list[dict]) -> str:
 </section>"""
 
 
+def account_block(accounts: dict) -> str:
+    """One card per account for the newest day; the day picker toggles them."""
+    if not accounts:
+        return ""
+    blocks: list[str] = []
+    for name, acct in accounts.items():
+        parts = ['<div class="acc">']
+        parts.append(f'<h3 class="acc-name">{html.escape(name)}</h3>')
+        for day in (acct.get("days") or [])[-1:]:
+            net = day.get("profit_bb", 0.0)
+            dcls = "pos" if net >= 0 else "neg"
+            date = html.escape(day.get("date", ""))
+            hands = day.get("hands", 0)
+            parts.append(
+                f'<section class="card acc-card" data-acc-day="{date}" hidden>'
+                f'<h4>{date} <span class="{dcls}">{net:+.1f} bb</span></h4>'
+                f'<div class="stats"><span>{hands} hands</span></div>'
+                f"{chart(day)}</section>"
+            )
+        if len(parts) == 2:
+            parts.append('<p class="empty">no hands yet</p>')
+        parts.append("</div>")
+        blocks.append("".join(parts))
+    return (
+        '<h2 class="sec">By account</h2><div class="accs">'
+        + "".join(blocks)
+        + "</div>"
+    )
+
+
 def main() -> int:
     if not DATA.is_file():
         print(f"missing {DATA} ? run: python tools\\strategy_profitability.py --update-canvas")
@@ -274,14 +321,58 @@ def main() -> int:
     wins = data.get("daily_top_wins") or {}
     total = sum(d.get("profit_bb", 0.0) for d in days)
     total_usd = sum(d.get("profit_usd", 0.0) for d in days)
-    links = " ".join(
-        f'<a href="#{html.escape(d["date"])}">{html.escape(d["date"][5:])}</a>' for d in days
+    dates = sorted(d["date"] for d in days)
+    newest = dates[-1] if dates else ""
+    picker = (
+        '<div class="daybar"><label for="day-pick">Day</label>'
+        f'<input type="date" id="day-pick" value="{html.escape(newest)}"'
+        f' min="{html.escape(dates[0] if dates else "")}" max="{html.escape(newest)}">'
+        '<button type="button" id="day-today">Today</button>'
+        f'<span id="day-label">{html.escape(newest or "no hands")}</span>'
+        "</div>"
     )
     body = "".join(day_block(d, wins.get(d["date"], [])) for d in days)
+    accounts = data.get("accounts") or {}
+    if not accounts:
+        try:
+            from src.stats.strategy_pnl import account_breakdown
+
+            accounts = account_breakdown(ROOT / "runs")
+        except Exception as exc:
+            print(f"account breakdown failed: {exc}")
+    account_html = account_block(accounts)
     lightbox = LIGHTBOX_HTML
     lightbox_js = LIGHTBOX_JS
+    day_js = """
+(function () {
+  var pick = document.getElementById("day-pick");
+  var label = document.getElementById("day-label");
+  var today = document.getElementById("day-today");
+  var cards = Array.prototype.slice.call(document.querySelectorAll("section.card"));
+  if (!cards.length || !pick) return;
+  var newest = cards.reduce(function (best, card) {
+    return card.id > best ? card.id : best;
+  }, cards[0].id);
+  function show(date) {
+    var hit = false;
+    cards.forEach(function (card) {
+      var on = card.id === date;
+      card.hidden = !on;
+      if (on) hit = true;
+    });
+    pick.value = date;
+    label.textContent = hit ? date : date + " - no hands";
+    document.querySelectorAll(".acc-card").forEach(function (card) {
+      card.hidden = card.dataset.accDay !== date;
+    });
+  }
+  show(newest);
+  pick.addEventListener("change", function () { if (pick.value) show(pick.value); });
+  today.addEventListener("click", function () { show(newest); });
+})();
+"""
     page = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>RebetKiller P&L</title>
+<html><head><meta charset="utf-8"><title>Dashboard</title>
 <style>
 body{{background:#14161a;color:#d8dde4;font:14px system-ui,sans-serif;margin:0;padding:20px}}
 h1{{font-size:20px;margin:0 0 4px}} h2{{font-size:15px;margin:0 0 8px}}
@@ -306,15 +397,30 @@ h1{{font-size:20px;margin:0 0 4px}} h2{{font-size:15px;margin:0 0 8px}}
 #lightbox button{{background:#1b1e24;color:#d8dde4;border:1px solid #333a44;border-radius:8px;padding:6px 12px;cursor:pointer;font:inherit}}
 #lightbox button:disabled{{opacity:.35;cursor:default}}
 nav a{{color:#8b95a3;margin-right:10px;font-size:12px}}
+.daybar{{display:flex;align-items:center;gap:10px;margin:0 0 16px;font-size:12px;color:#8b95a3}}
+.daybar input{{background:#1b1e24;color:#d8dde4;border:1px solid #333a44;border-radius:8px;padding:5px 8px;font:inherit}}
+.daybar input::-webkit-calendar-picker-indicator{{filter:invert(.75);cursor:pointer}}
+.daybar button{{background:#1b1e24;color:#d8dde4;border:1px solid #333a44;border-radius:8px;padding:5px 10px;cursor:pointer;font:inherit}}
+.daybar button:hover{{border-color:#4da3ff}}
+#day-label{{color:#d8dde4}}
+.sec{{font-size:15px;margin:22px 0 10px}}
+.accs{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:20px}}
+@media (max-width:900px){{.accs{{grid-template-columns:1fr}}}}
+.acc{{background:#171a20;border:1px solid #272c34;border-radius:10px;padding:12px}}
+.acc-name{{font-size:13px;margin:0 0 10px;display:flex;justify-content:space-between;gap:10px;color:#d8dde4}}
+.acc-total{{font-size:12px;font-weight:400}}
+.acc h4{{font-size:12px;margin:0 0 6px;color:#8b95a3;font-weight:500}}
+.acc .card{{margin:0 0 10px}}
+section.card[hidden]{{display:none}}
 .empty{{color:#8b95a3}}
 </style></head><body>
-<h1>RebetKiller P&L</h1>
-<p class="stats">all-time <span class="{'pos' if total >= 0 else 'neg'}">{total:+.1f} bb</span>
- ? ${total_usd:.2f} ? {len(days)} days ? updated {html.escape(str(data.get('dashboard_updated_at')))}</p>
-<nav>{links}</nav>
+<h1>Dashboard</h1>
+<nav>{picker}</nav>
 {body}
+{account_html}
 {lightbox}
 <script>{lightbox_js}</script>
+<script>{day_js}</script>
 </body></html>"""
     OUT.write_text(page, encoding="utf-8")
     print(f"wrote {OUT}")
@@ -342,7 +448,7 @@ def add_browser_button(path: Path | None = None) -> None:
             'font:800 13px/1.2 ui-sans-serif,system-ui,sans-serif;text-decoration:none">'
             '&#8599; Open in browser</a>'
         )
-        anchor = "<h1>RebetKiller P&L</h1>"
+        anchor = "<h1>Dashboard</h1>"
         if anchor in html:
             html = html.replace(anchor, anchor + block, 1)
         else:
@@ -397,6 +503,4 @@ if __name__ == "__main__":
         main()
     except SystemExit as _exc:
         _exit_code = _exc.code if isinstance(_exc.code, int) else 0
-    finally:
-        add_browser_button()
     raise SystemExit(_exit_code)

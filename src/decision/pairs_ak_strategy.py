@@ -2205,12 +2205,21 @@ def _decide_aqo_passive_postflop(snapshot: HandSnapshot) -> Action:
     return Action(ActionKind.FOLD, f"{prefix}_fold")
 
 
+def _aq_deep_suited_ace(snapshot: HandSnapshot) -> bool:
+    """Deep stacks: AQs is only a suited ace, so the AK top-pair lines stand down."""
+    if hole_cards_key(snapshot.hero_hole_cards) != "AQs":
+        return False
+    return _any_deep_stack(snapshot)
+
+
 def _decide_aqo_postflop(snapshot: HandSnapshot) -> Action:
     dp = _decide_board_trips_and_dp_boat(snapshot)
     if dp is not None:
         return dp
     if _aqo_called_preflop_3bet(snapshot) and _aqo_just_queen_no_ace_or_king(snapshot):
         return _decide_aqo_3bet_queen_check_call(snapshot)
+    if _aq_deep_suited_ace(snapshot):
+        return _decide_suited_connector_postflop(snapshot)
     if _aqo_flopped_strong_top_pair(snapshot):
         return _decide_ak_postflop(snapshot)
     if _aqo_flopped_queen_with_king_board(snapshot):

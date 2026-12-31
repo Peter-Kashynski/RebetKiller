@@ -8,7 +8,7 @@ from src.stats.strategy_pnl import (
 )
 
 
-def test_daily_big_hands_over_20bb_wins_only(tmp_path, monkeypatch):
+def test_daily_big_hands_over_40bb_wins_only(tmp_path, monkeypatch):
     import src.stats.strategy_pnl as spnl
 
     monkeypatch.setattr(spnl, "ROOT", tmp_path)
@@ -85,7 +85,7 @@ def test_daily_big_hands_over_20bb_wins_only(tmp_path, monkeypatch):
     assert wins[0]["profit_bb"] == 60.0
     assert wins[1]["profit_bb"] == 55.5
     assert wins[2]["profit_bb"] == 45.0
-    assert DAILY_BIG_HAND_MIN_BB == 20.0
+    assert DAILY_BIG_HAND_MIN_BB == 40.0
 
 
 def test_dashboard_test_capture_lists_on_today(tmp_path, monkeypatch):
@@ -250,8 +250,8 @@ def test_team_big_win_screenshot_lists_with_pairs_default(tmp_path, monkeypatch)
                     "event": "hand_pnl",
                     "strategy": "team_bobbymack",
                     "ts": "2026-12-27T21:19:32+00:00",
-                    "profit_chips": 12.22,
-                    "profit_bb": 24.44,
+                    "profit_chips": 22.22,
+                    "profit_bb": 44.44,
                     "bb_size": 0.5,
                     "hand_number": 3,
                     "win_screenshot": shot_rel,
@@ -268,7 +268,7 @@ def test_team_big_win_screenshot_lists_with_pairs_default(tmp_path, monkeypatch)
     report = aggregate_strategy_pnl_paths([pairs, team])
     assert report.default_strategy == "pairs_Axs_54s+"
     wins = report.daily_top_wins()["2026-12-27"]
-    assert wins[0]["profit_bb"] == 24.44
+    assert wins[0]["profit_bb"] == 44.44
     assert wins[0]["screenshot_data_url"]
 
 

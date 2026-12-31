@@ -225,3 +225,28 @@ def test_premium_raises_partner_limp_outside_blinds():
     )
     assert act.kind == ActionKind.RAISE
     assert act.reason.endswith("_open_4bb")
+
+
+def test_premium_flats_a_stranger_open():
+    act = decide_team_preflop(
+        _snap(third_bet=6.0), team=_cfg(), fallback=_stub, peer=["7c", "2d"],
+    )
+    assert act.kind == ActionKind.CALL
+    assert act.reason == "team_premium_flat_open_call"
+
+
+def test_non_premium_three_bets_the_premium_flat():
+    act = decide_team_preflop(
+        _snap(hero_cards=("7c", "2d"), third_bet=6.0, partner_bet=6.0),
+        team=_cfg(), fallback=_stub, peer=["Ah", "Ad"],
+    )
+    assert act.kind == ActionKind.RAISE
+    assert act.raise_pot_percent == 50
+
+
+def test_non_premium_folds_to_the_premium_four_bet():
+    act = decide_team_preflop(
+        _snap(hero_cards=("7c", "2d"), third_bet=6.0, partner_bet=24.0),
+        team=_cfg(), fallback=_stub, peer=["Ah", "Ad"],
+    )
+    assert act.kind == ActionKind.FOLD
