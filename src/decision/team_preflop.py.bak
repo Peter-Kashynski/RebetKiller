@@ -819,10 +819,10 @@ def decide_team_preflop(
         return aq
 
     partner = _partner_seat(snapshot, team)
-    if partner is None and peer is None:
-        return _fallback(snapshot, fallback, "team_no_partner")
     if partner is None:
-        partner = SeatSnapshot(anchor="0", occupied=True)
+        # Nobody by the partner's name is seated: a peer file left over from an
+        # earlier hand must not invent a partner.
+        return _fallback(snapshot, fallback, "team_no_partner")
     if partner.folded:
         return _fallback(snapshot, fallback, "team_partner_folded")
 

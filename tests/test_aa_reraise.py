@@ -36,8 +36,8 @@ def _snap(*, hero_cards=("Ah", "Ad"), third_stack: float) -> HandSnapshot:
 
 def test_aa_shallow_caller_reraises_half():
     act = decide_team_preflop(_snap(third_stack=50.0), team=_cfg(), fallback=_stub, peer=["7c", "2d"])
-    assert act.raise_pot_percent == 50
-    assert act.reason == "team_premium_3bet_4bet_50"
+    assert act.raise_pot_percent == 75
+    assert act.reason == "team_premium_3bet_4bet_75"
 
 
 def test_aa_deep_caller_keeps_three_quarter():

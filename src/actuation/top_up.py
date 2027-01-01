@@ -34,6 +34,8 @@ def auto_reseat_paused() -> bool:
 STEP_TIMEOUT_S = 45.0
 POLL_GAP_S = 0.35
 PICK_SEAT_POLL_S = 0.12
+# A seat can be sniped between the empty-seat click and TAKE THE SEAT.
+TAKE_SEAT_MAX_TRIES = 3
 POST_TOP_UP_COOLDOWN_S = 12.0
 # After leaving a short table, avoid immediate pick_seat (leave/rejoin loops).
 SHORT_TABLE_REJOIN_COOLDOWN_S = 30.0
@@ -373,6 +375,7 @@ class TopUpRunner:
     _short_leave_saw_hand: bool = field(default=False, repr=False)
     _short_leave_armed_at: float = field(default=0.0, repr=False)
     _exit_tries: int = field(default=0, repr=False)
+    _take_tries: int = field(default=0, repr=False)
     # Game kicked us after a short/zero stack — sit back down.
     _reseat_after_bust: bool = field(default=False, repr=False)
     # Learned from Intended Stack dialog when sitting (50 / 25 / etc.); survives reset().
@@ -533,6 +536,16 @@ class TopUpRunner:
         self._short_leave_saw_hand = False
         self._short_leave_armed_at = 0.0
         self._exit_tries = 0
+        self._take_tries = 0
+
+    def _reset_seat_choice(self) -> None:
+        """Forget the seat we were trying so pick_seat chooses a fresh one."""
+        self._planned_seat = None
+        self._logged_seat_pick = None
+        self._picked_seat = None
+        self._clicked_take = False
+        self._set_stack_max = False
+        self._take_tries = 0
 
     def _idle_blocked(self, now: float) -> bool:
         """After a reseat/top-up, skip low-stack leave until stack/pot settle."""
@@ -646,9 +659,12 @@ class TopUpRunner:
             elif reseat:
                 self._stack_before = 0.0
         self._reseat_flow = reseat
-        if not reseat:
-            self._picked_seat = None
-            self._intended_buy_in = None
+        # Always forget the previous seat attempt so a retry picks a fresh one.
+        self._planned_seat = None
+        self._logged_seat_pick = None
+        self._picked_seat = None
+        self._intended_buy_in = None
+        self._take_tries = 0
         self.phase = phase
         self.started_at = now
         self.step_at = now
@@ -1022,7 +1038,20 @@ class TopUpRunner:
                 self.step_at = now
                 return True
             self._sync_buy_in_from_dialog(reader)
-            if take_seat_visible(reader):
+            dialog_up = take_seat_visible(reader)
+            if not dialog_up:
+                # Dialog gone and we are not seated: the seat was taken by
+                # somebody else. Do not wait for STEP_TIMEOUT_S - re-pick now.
+                if now - self.step_at >= POLL_GAP_S:
+                    _log(
+                        f"★ Top-up: seat {self._picked_seat} taken - picking another",
+                        quiet=log_quiet,
+                    )
+                    self._reset_seat_choice()
+                    self.phase = "pick_seat"
+                    self.step_at = now
+                return True
+            if dialog_up:
                 if not self._set_stack_max:
                     fallback = self.table_buy_in(reader)
                     res = set_intended_stack_to_max(
@@ -1055,10 +1084,20 @@ class TopUpRunner:
                             quiet=log_quiet,
                         )
                 if not self._clicked_take and now - self.step_at >= POLL_GAP_S:
+                    if self._take_tries >= TAKE_SEAT_MAX_TRIES:
+                        _log(
+                            f"★ Top-up: take seat refused {self._take_tries}x - picking another",
+                            quiet=log_quiet,
+                        )
+                        self._reset_seat_choice()
+                        self.phase = "pick_seat"
+                        self.step_at = now
+                        return True
                     res = click_take_seat(reader, dry_run=dry_run)
-                    self._clicked_take = True
                     self.step_at = now
+                    self._take_tries += 1
                     if res.ok:
+                        self._clicked_take = True
                         self.phase = "wait_seated"
                     else:
                         _log(
@@ -1069,6 +1108,18 @@ class TopUpRunner:
 
         if self.phase == "wait_seated":
             if not _hero_effectively_seated(snap, reader, self.prefer_anchor):
+                if (
+                    now - self.step_at >= POLL_GAP_S
+                    and not take_seat_visible(reader)
+                    and not leave_seat_visible(reader)
+                ):
+                    _log(
+                        f"★ Top-up: seat {self._picked_seat} not granted - picking another",
+                        quiet=log_quiet,
+                    )
+                    self._reset_seat_choice()
+                    self.phase = "pick_seat"
+                    self.step_at = now
                 return True
             hero = _confirmed_hero_seat(snap)
             stack = float(hero.stack) if hero is not None and hero.stack is not None else None
