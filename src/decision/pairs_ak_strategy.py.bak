@@ -128,7 +128,7 @@ def _implied_win_pool(snapshot: HandSnapshot, to_call: float) -> float:
     A team partner's stack is excluded either way: those chips come back to us.
     """
     pool = _pot(snapshot) + to_call
-    partner = snapshot.partner_anchor
+    partner = getattr(snapshot, "partner_anchor", None)
     live = [
         seat
         for anchor, seat in snapshot.seats.items()
@@ -176,14 +176,22 @@ def _deepest_live_stack_bb(snapshot: HandSnapshot) -> float | None:
         bb = infer_bb_size(snapshot)
     if bb is None or bb <= 0.05:
         return None
+    partner = getattr(snapshot, "partner_anchor", None)
     deepest = 0.0
     for seat in snapshot.seats.values():
         if not seat.occupied or seat.folded or seat.stack is None:
             continue
+        if seat.is_hero or (partner and seat.anchor == partner):
+            continue
         deepest = max(deepest, float(seat.stack))
     if deepest <= 0.05:
         return None
-    return deepest / bb
+    depth = deepest / bb
+    import os
+
+    if os.environ.get("REBET_DEBUG_QQ"):
+        print(f"[qq_deep] bb={bb:.2f} deepest_opp={deepest:.2f} = {depth:.1f}bb")
+    return depth
 
 
 def qq_deep_stack(snapshot: HandSnapshot) -> bool:
@@ -2205,12 +2213,21 @@ def _decide_aqo_passive_postflop(snapshot: HandSnapshot) -> Action:
     return Action(ActionKind.FOLD, f"{prefix}_fold")
 
 
+def _aq_deep_suited_ace(snapshot: HandSnapshot) -> bool:
+    """Deep stacks: AQs is only a suited ace, so the AK top-pair lines stand down."""
+    if hole_cards_key(snapshot.hero_hole_cards) != "AQs":
+        return False
+    return _any_deep_stack(snapshot)
+
+
 def _decide_aqo_postflop(snapshot: HandSnapshot) -> Action:
     dp = _decide_board_trips_and_dp_boat(snapshot)
     if dp is not None:
         return dp
     if _aqo_called_preflop_3bet(snapshot) and _aqo_just_queen_no_ace_or_king(snapshot):
         return _decide_aqo_3bet_queen_check_call(snapshot)
+    if _aq_deep_suited_ace(snapshot):
+        return _decide_suited_connector_postflop(snapshot)
     if _aqo_flopped_strong_top_pair(snapshot):
         return _decide_ak_postflop(snapshot)
     if _aqo_flopped_queen_with_king_board(snapshot):

@@ -246,7 +246,8 @@ LIGHTBOX_JS = """
   document.addEventListener("click", (e) => {
     const tile = e.target.closest(".tile");
     if (tile) {
-      tiles = Array.from(document.querySelectorAll(".tile")).filter((t) => t.dataset.full);
+      const scope = tile.closest("section.card") || document;
+      tiles = Array.from(scope.querySelectorAll(".tile")).filter((t) => t.dataset.full);
       show(tiles.indexOf(tile));
       return;
     }
@@ -273,7 +274,6 @@ def day_block(day: dict, wins: list[dict]) -> str:
   <h2>{html.escape(day['date'])} <span class="{cls}">{net:+.1f} bb</span></h2>
   <div class="stats">
     <span>{day.get('hands', 0)} hands</span>
-    <span>{day.get('wins', 0)} won / {day.get('losses', 0)} lost</span>
     <span>{day.get('bb_per_100') if day.get('bb_per_100') is not None else '?'} bb/100</span>
     <span>${day.get('profit_usd', 0):.2f}</span>
   </div>

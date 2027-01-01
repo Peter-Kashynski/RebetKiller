@@ -38,14 +38,16 @@ def human_act_delay_s(
     kind: ActionKind,
     *,
     strategy: str | None = None,
+    reason: str | None = None,
 ) -> float:
     """Street-timed delays; preflop fold is snap, preflop call/raise uses full preflop pause."""
     if street == "preflop":
         if strategy is not None and strategy.startswith("team_"):
             if kind == ActionKind.FOLD:
-                # Premium held by the partner: pause so the fold reads deliberate.
-                return 2.0
-            return random.uniform(1.2, 2.6)
+                if reason is not None and "partner_premium" in reason:
+                    return 3.0
+                return 0.0
+            return random.uniform(1.0, 2.0)
         if kind == ActionKind.FOLD:
             return random.uniform(0.0, 0.5)
         if kind in (

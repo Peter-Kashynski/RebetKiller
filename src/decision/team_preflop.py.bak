@@ -639,20 +639,17 @@ def _max_other_bet(snapshot: HandSnapshot, partner: SeatSnapshot) -> float:
 def _partner_matched_open(snapshot: HandSnapshot, partner: SeatSnapshot) -> bool:
     """The partner has already called the open, so it is behind us, not ahead.
 
-    Someone above the partner means the partner called. On a tie the tracker's
-    preflop raiser decides: if it names the partner, the partner opened and the
-    table called, so the partner stays the raiser.
+    When the tracker names the preflop raiser, that decides it: a raiser who is
+    not the partner means the partner called. Otherwise the wager size decides,
+    and a tie reads as a call.
     """
     other = _max_other_bet(snapshot, partner)
     if other <= 0.05:
         return False
-    partner_bet = partner.street_bet or 0.0
-    if partner_bet < other - 0.02:
-        return True
     pfr = snapshot.preflop_raiser_anchor
     if pfr is not None:
         return pfr != partner.anchor
-    return True
+    return (partner.street_bet or 0.0) >= other - 0.02
 
 
 

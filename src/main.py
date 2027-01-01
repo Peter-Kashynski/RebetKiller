@@ -724,7 +724,7 @@ def run_loop(
             delay_sig = (turn_sig, action_key)
             if act_ready_at is None or delay_sig != last_delay_sig:
                 act_ready_at = time.monotonic() + human_act_delay_s(
-                    snap.street, action.kind, strategy=strategy
+                    snap.street, action.kind, strategy=strategy, reason=action.reason
                 )
                 last_delay_sig = delay_sig
                 last_hero_turn_sig = turn_sig

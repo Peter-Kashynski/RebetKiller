@@ -246,7 +246,8 @@ LIGHTBOX_JS = """
   document.addEventListener("click", (e) => {
     const tile = e.target.closest(".tile");
     if (tile) {
-      tiles = Array.from(document.querySelectorAll(".tile")).filter((t) => t.dataset.full);
+      const scope = tile.closest("section.card") || document;
+      tiles = Array.from(scope.querySelectorAll(".tile")).filter((t) => t.dataset.full);
       show(tiles.indexOf(tile));
       return;
     }
@@ -332,7 +333,15 @@ def main() -> int:
         "</div>"
     )
     body = "".join(day_block(d, wins.get(d["date"], [])) for d in days)
-    account_html = account_block(data.get("accounts") or {})
+    accounts = data.get("accounts") or {}
+    if not accounts:
+        try:
+            from src.stats.strategy_pnl import account_breakdown
+
+            accounts = account_breakdown(ROOT / "runs")
+        except Exception as exc:
+            print(f"account breakdown failed: {exc}")
+    account_html = account_block(accounts)
     lightbox = LIGHTBOX_HTML
     lightbox_js = LIGHTBOX_JS
     day_js = """

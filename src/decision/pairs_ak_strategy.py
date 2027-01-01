@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from src.decision.action import Action, ActionKind
 from src.decision.pair_strategy import _can_bet, _can_check, _can_raise, _facing_bet
+from src.decision.nut_flush import decide_one_card_nut_flush
 from src.decision.chart_preflop import _load_table_layout, _open_raise, is_preflop_spot
 from src.decision.simple_preflop import _simple_three_bet, decide_simple_8max_preflop
 from src.poker.board_texture import (
@@ -128,7 +129,7 @@ def _implied_win_pool(snapshot: HandSnapshot, to_call: float) -> float:
     A team partner's stack is excluded either way: those chips come back to us.
     """
     pool = _pot(snapshot) + to_call
-    partner = snapshot.partner_anchor
+    partner = getattr(snapshot, "partner_anchor", None)
     live = [
         seat
         for anchor, seat in snapshot.seats.items()
@@ -176,14 +177,22 @@ def _deepest_live_stack_bb(snapshot: HandSnapshot) -> float | None:
         bb = infer_bb_size(snapshot)
     if bb is None or bb <= 0.05:
         return None
+    partner = getattr(snapshot, "partner_anchor", None)
     deepest = 0.0
     for seat in snapshot.seats.values():
         if not seat.occupied or seat.folded or seat.stack is None:
             continue
+        if seat.is_hero or (partner and seat.anchor == partner):
+            continue
         deepest = max(deepest, float(seat.stack))
     if deepest <= 0.05:
         return None
-    return deepest / bb
+    depth = deepest / bb
+    import os
+
+    if os.environ.get("REBET_DEBUG_QQ"):
+        print(f"[qq_deep] bb={bb:.2f} deepest_opp={deepest:.2f} = {depth:.1f}bb")
+    return depth
 
 
 def qq_deep_stack(snapshot: HandSnapshot) -> bool:
@@ -3456,6 +3465,9 @@ def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
         return aq
 
     if snapshot.street != "preflop":
+        nut_flush = decide_one_card_nut_flush(snapshot)
+        if nut_flush is not None:
+            return nut_flush
         three_flush = _decide_set_or_straight_three_flush(snapshot)
         if three_flush is not None:
             return three_flush
