@@ -395,7 +395,9 @@ class TopUpRunner:
         return result
 
     def table_buy_in(self, reader: RebetDomReader | None = None) -> float:
-        """Table max buy-in: learned at sit, then live dialog, else config fallback."""
+        """Table max buy-in: config wins when set, else learned/dialog."""
+        if self.cfg.buy_in_chips > 0:
+            return self.cfg.buy_in_chips
         if self._table_max_buy_in is not None and self._table_max_buy_in > 0:
             return self._table_max_buy_in
         if self._active_buy_in is not None and self._active_buy_in > 0:
@@ -411,11 +413,16 @@ class TopUpRunner:
 
     def _persist_cap(self) -> None:
         """Write the dialog-sourced max for this table. Guesses never call this."""
+        if self.cfg.buy_in_chips > 0:
+            return
         if self._cap_key and self._table_max_buy_in and self._table_max_buy_in > 0:
             self._cap_store.set(self._cap_key, self._table_max_buy_in)
 
     def _apply_stored_table_cap(self, reader: RebetDomReader) -> None:
         """Stored max for this table outranks the config; a new table clears it."""
+        if self.cfg.buy_in_chips > 0:
+            self._cap_key = table_key_from_url(reader.page_url())
+            return
         key = table_key_from_url(reader.page_url())
         if key != self._cap_key:
             self._cap_key = key
@@ -432,6 +439,8 @@ class TopUpRunner:
     def remember_table_buy_in(
         self, value: float | None, *, reader: RebetDomReader | None = None
     ) -> None:
+        if self.cfg.buy_in_chips > 0:
+            return
         if value is None or value <= 0:
             return
         self._table_max_buy_in = float(value)

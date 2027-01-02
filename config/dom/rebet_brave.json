@@ -1,10 +1,10 @@
 {
-    "cdp_url":  "http://127.0.0.1:9223",
-    "page_url_contains":  "rebet",
-    "top_up_enabled":  true,
-    "top_up_buy_in_chips":  50,
-    "top_up_rebuy_chips":  50,
-    "top_up_threshold":  0.8,
-    "min_players_at_table":  4,
-    "top_up_auto_reseat_when_unseated":  false
+  "cdp_url": "http://127.0.0.1:9223",
+  "page_url_contains": "rebet",
+  "top_up_enabled": true,
+  "top_up_buy_in_chips": 60.0,
+  "top_up_rebuy_chips": 50,
+  "top_up_threshold": 0.9,
+  "min_players_at_table": 0,
+  "top_up_auto_reseat_when_unseated": false
 }

@@ -11,6 +11,7 @@ line with any two cards (testing only).
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal
@@ -28,6 +29,13 @@ Role = Literal["aggressor", "premium", "continue", "fold"]
 RANK_ORDER = {"AA": 5, "KK": 4, "QQ": 3, "AKs": 2, "AKo": 1}
 PREMIUM_KEYS = frozenset(RANK_ORDER)  # QQ leaves this tier past 100bb
 DEFAULT_CFG_PATH = ROOT / "config" / "team" / "team.json"
+
+# Peer-wait budget before falling back to the solo decision. Pairs need the
+# partner's cards (same-pair fold, blocked set odds); trash only needs to know
+# whether the partner is premium, so it waits far less.
+_WAIT_PEER_S_PAIR = 2.5
+_WAIT_PEER_S_TRASH = 0.25
+_wait_since: dict[str, float] = {}
 
 Fallback = Callable[[HandSnapshot], Action] | None
 
@@ -748,14 +756,50 @@ def decide_team_preflop(
     fallback: Fallback = None,
     peer: list[str] | None = None,
 ) -> Action:
+    """Wrapper: the peer budget is per account and only clears on an action."""
+    action = _decide_team_preflop_inner(
+        snapshot, team=team, fallback=fallback, peer=peer
+    )
+    if action.kind != ActionKind.NONE:
+        _wait_since.pop(team.account, None)
+    return action
+
+
+def _decide_team_preflop_inner(
+    snapshot: HandSnapshot,
+    *,
+    team: TeamConfig,
+    fallback: Fallback = None,
+    peer: list[str] | None = None,
+) -> Action:
     if not snapshot.hero_to_act:
         return Action(ActionKind.NONE, "team_waiting")
     if len(snapshot.hero_hole_cards) < 2:
         return Action(ActionKind.NONE, "team_unknown_hole_cards")
     if peer is None:
-        from src.team.sync import read_peer
+        from src.team.sync import read_peer_state
 
-        peer = read_peer(team.partner_username)
+        state, cards = read_peer_state(team.partner_username)
+        peer = cards
+    else:
+        state = "ready"
+    if peer is None and is_preflop_spot(snapshot):
+        # No file and no partner seat both mean nothing is coming: act now.
+        early = _partner_seat(snapshot, team)
+        if early is None or early.folded or state == "absent":
+            return _fallback(snapshot, fallback, "team_peer_no_partner")
+        key = team.account
+        budget = (
+            _WAIT_PEER_S_PAIR
+            if _is_pocket_pair(hole_cards_key(snapshot.hero_hole_cards) or "")
+            else _WAIT_PEER_S_TRASH
+        )
+        started = _wait_since.setdefault(key, time.monotonic())
+        if time.monotonic() - started < budget:
+            return Action(ActionKind.NONE, "team_wait_peer")
+        return _fallback(snapshot, fallback, "team_peer_timeout")
+    # No clearing on sight: a flickering peer file must not restart the budget.
+    # The key is per hole cards, so a new hand starts a fresh one anyway.
     if not is_preflop_spot(snapshot):
         post_partner = _partner_seat(snapshot, team)
         if post_partner is not None and not post_partner.folded:

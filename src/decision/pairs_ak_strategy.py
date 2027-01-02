@@ -3445,6 +3445,49 @@ def _stamp_partner_anchor(snapshot: HandSnapshot) -> None:
         print(f"Partner seat: {anchor or 'not seated'}")
 
 
+def _flush_possible_on_board(board: list[str]) -> bool:
+    """True when three or more of one suit are on the board."""
+    suits = [c.strip()[-1:].lower() for c in board if c and len(c.strip()) >= 2]
+    return any(suits.count(s) >= 3 for s in set(suits))
+
+
+def _hero_nut_flush(hole: list[str], board: list[str]) -> bool:
+    """Hero holds the ace of a suit with three or more of it on the board."""
+    suits = [c.strip()[-1:].lower() for c in board if c and len(c.strip()) >= 2]
+    for suit in set(suits):
+        if suits.count(suit) < 3:
+            continue
+        mine = [c for c in hole if c.strip()[-1:].lower() == suit]
+        if len(mine) == 2 and any(c.strip().lower().startswith("a") for c in mine):
+            return True
+    return False
+
+
+def _decide_hero_nuts(snapshot: HandSnapshot) -> Action | None:
+    """Never fold the nuts: nut straight or nut flush on an unpaired board."""
+    if snapshot.street not in ("turn", "river"):
+        return None
+    hole, board = snapshot.hero_hole_cards, snapshot.board_cards
+    if len(hole) < 2 or len(board) < 4:
+        return None
+    from src.poker.hand_eval import hero_nut_straight
+
+    if board_has_paired_rank(board):
+        return None
+    unbeatable = False
+    if hero_nut_straight(hole_cards=hole, board_cards=board) and not _flush_possible_on_board(board):
+        unbeatable = True
+    if _hero_nut_flush(hole, board):
+        unbeatable = True
+    if not unbeatable:
+        return None
+    if _facing_bet(snapshot):
+        return Action(ActionKind.CALL, "hero_nuts_call")
+    if _can_check(snapshot):
+        return Action(ActionKind.CHECK, "hero_nuts_check")
+    return Action(ActionKind.CALL, "hero_nuts_call")
+
+
 def decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
     _stamp_partner_anchor(snapshot)
     action = _bet_after_checked_through(
@@ -3454,6 +3497,9 @@ def decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
 
 
 def _decide_pairs_ak_strategy(snapshot: HandSnapshot) -> Action:
+    nuts = _decide_hero_nuts(snapshot)
+    if nuts is not None:
+        return nuts
     if not snapshot.hero_to_act:
         return Action(ActionKind.NONE, "waiting")
 

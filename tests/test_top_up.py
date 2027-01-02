@@ -60,7 +60,7 @@ def test_header_shows_max_buy_in_and_top_up_in_dollars():
 
 def test_learned_buy_in_log_uses_dollars_and_live_header(capsys):
     runner = TopUpRunner(
-        TopUpConfig(buy_in_chips=25.0, threshold=0.8, min_players_at_table=4)
+        TopUpConfig(buy_in_chips=0.0, threshold=0.8, min_players_at_table=4)
     )
     runner.remember_table_buy_in(50.0)
     runner._log_learned_buy_in_once(None, quiet=False)
@@ -89,7 +89,7 @@ def test_buy_in_log_survives_brief_unseated_flicker():
 
 
 def test_learned_table_buy_in_survives_reset():
-    runner = TopUpRunner(TopUpConfig(buy_in_chips=100.0, threshold=0.8))
+    runner = TopUpRunner(TopUpConfig(buy_in_chips=0.0, threshold=0.8))
     runner.remember_table_buy_in(50.0)
     runner.reset()
     assert runner.table_buy_in() == 50.0
@@ -97,7 +97,7 @@ def test_learned_table_buy_in_survives_reset():
 
 
 def test_post_reseat_cooldown_blocks_top_up_idle():
-    runner = TopUpRunner(TopUpConfig(enabled=True, buy_in_chips=25.0, threshold=0.9))
+    runner = TopUpRunner(TopUpConfig(enabled=True, buy_in_chips=0.0, threshold=0.9))
     runner.remember_table_buy_in(25.0)
     runner._cooldown_until = time.monotonic() + 60.0
     reader = MagicMock()
@@ -108,7 +108,7 @@ def test_post_reseat_cooldown_blocks_top_up_idle():
 
 
 def test_needs_top_up_uses_learned_buy_in():
-    runner = TopUpRunner(TopUpConfig(buy_in_chips=100.0, threshold=0.9))
+    runner = TopUpRunner(TopUpConfig(buy_in_chips=0.0, threshold=0.9))
     runner.remember_table_buy_in(25.0)
     snap = _snap(stack=22.0)
     assert needs_top_up(snap, runner.cfg, buy_in_chips=runner.table_buy_in())
@@ -536,7 +536,7 @@ def test_infer_buy_in_80_max_table():
 
 def test_seated_short_stack_learns_100_and_leaves():
     runner = TopUpRunner(
-        TopUpConfig(enabled=True, buy_in_chips=25.0, threshold=0.9)
+        TopUpConfig(enabled=True, buy_in_chips=0.0, threshold=0.9, min_players_at_table=1)
     )
     reader = MagicMock()
     snap = HandSnapshot(
@@ -686,3 +686,9 @@ def test_sitting_out_does_not_look_like_short_table():
     assert blocked is True
     click_back.assert_called_once()
     assert runner.phase == "idle"
+
+
+def test_config_outranks_learned_and_store():
+    runner = TopUpRunner(TopUpConfig(buy_in_chips=80.0, threshold=0.9))
+    runner.remember_table_buy_in(150.0)
+    assert runner.table_buy_in() == 80.0

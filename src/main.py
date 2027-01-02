@@ -45,6 +45,34 @@ from src.state.tracker import hero_stack_chips as _hero_stack_chips
 PREFLOP_DEAL_GRACE_S = 5.0
 
 
+def _append_flop_review(payload: dict, snap: HandSnapshot) -> None:
+    """Append one reviewable block for a hand that saw the flop."""
+    ts = str(payload.get("ts", ""))
+    day = ts[:10] or "unknown"
+    path = Path(__file__).resolve().parents[1] / "runs" / "flop_hands" / f"{day}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    holes = " ".join(snap.hero_hole_cards or []) or "?"
+    board = " ".join(snap.board_cards or []) or "-"
+    bb = payload.get("profit_bb")
+    result = f"{bb:+.2f} bb" if isinstance(bb, (int, float)) else "n/a"
+    head = (
+        f"[{ts[:19].replace('T', ' ')}] hand {payload.get('hand_number')} | "
+        f"{holes} | board {board} | {result}"
+    )
+    history = str(payload.get("hand_history") or "").strip()
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(head + "\n")
+        if history:
+            fh.write(f"    {history}\n")
+        fh.write("\n")
+
+# Live visibility for silent holds: any gate that blocks an action prints
+# its reason and how long it has held, at most once a second.
+_wait_reason: str | None = None
+_wait_since: float | None = None
+_wait_printed: float = 0.0
+
+
 def _hero_first_to_act_preflop(snap: HandSnapshot) -> bool:
     """Unposted on preflop (e.g. BTN before blinds complete in the UI)."""
     if not is_preflop_spot(snap) or not snap.hero_to_act:
@@ -316,6 +344,10 @@ def run_loop(
                 observer_showdown=capture_next_showdown_armed(),
             )
 
+        if strategy in TEAM_ACCOUNTS and len(raw.hero_hole_cards) >= 2:
+            from src.team.sync import publish
+
+            publish(team_cfg.account, raw.hero_hole_cards)
         snap, events = tracker.update(raw)
         # Stabilizer wants 2 agreeing frames in live mode.
         if not image_path and not dom_first:
@@ -325,13 +357,6 @@ def run_loop(
             snap, events2 = tracker.update(raw)
             events.extend(events2)
 
-        if (
-            strategy in TEAM_ACCOUNTS
-            and len(snap.hero_hole_cards) >= 2
-        ):
-            from src.team.sync import publish
-
-            publish(team_cfg.account, snap.hero_hole_cards)
 
         if not watch and not print_events:
             from src.stats.hand_pnl_console import (
@@ -604,6 +629,11 @@ def run_loop(
                         if log_file:
                             log_file.write(json.dumps(pnl_payload) + "\n")
                             log_file.flush()
+                        if saw_flop:
+                            try:
+                                _append_flop_review(pnl_payload, snap)
+                            except OSError:
+                                pass
                         if compact_end and show_pnl_console:
                             pnl_holes = compact_pnl_hole_cards(
                                 played_postflop=played_postflop,
@@ -639,6 +669,7 @@ def run_loop(
                 and not print_events
                 and ev.event == "seat_action"
                 and not snap.hero_folded
+                and len(snap.hero_hole_cards) >= 2
             ):
                 from src.stats.hand_pnl_console import (
                     compact_seat_action_console_line,
@@ -690,6 +721,8 @@ def run_loop(
             last_hero_turn_sig = None
             last_delay_sig = None
         if top_up_paused:
+            if not watch:
+                print("… top_up_paused")
             return
         if watch or not snap.hero_to_act:
             return
@@ -715,9 +748,32 @@ def run_loop(
 
         action = decide(snap)
         if action.kind == ActionKind.NONE:
+            global _wait_reason, _wait_since, _wait_printed
+            now = time.monotonic()
+            if action.reason != _wait_reason:
+                _wait_reason = action.reason
+                if _wait_since is None:
+                    _wait_since = now
+                _wait_printed = 0.0
+            held = now - (_wait_since if _wait_since is not None else now)
+            if not watch and now - _wait_printed >= 1.0:
+                _wait_printed = now
+                print(f"… {action.reason} ({held:.1f}s)")
             return
+        _wait_reason = None
+        _wait_since = None
         action_key = f"{snap.street}:{action.kind}:{action.reason}"
         if action_key == last_action_key:
+            now = time.monotonic()
+            tag = f"dedupe:{action_key}"
+            if _wait_reason != tag:
+                _wait_reason = tag
+                _wait_since = now
+                _wait_printed = 0.0
+            held = now - (_wait_since if _wait_since is not None else now)
+            if not watch and now - _wait_printed >= 1.0:
+                _wait_printed = now
+                print(f"… ready but not clicking: {action.reason} ({held:.1f}s)")
             return
 
         if human_delay:
